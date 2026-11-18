@@ -10,7 +10,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "devDependencies": {
     "@types/node": "^25.8.0",
     "@types/pdf-parse": "^1.1.5",
