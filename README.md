@@ -187,4 +187,11 @@ The current desktop tool also doubles as the data pipeline for a long-term perso
 
 ## License
 
-_TBD — add a license of your choice (e.g. MIT) before public release._
+Cipher is source-available under the **PolyForm Noncommercial License 1.0.0**.
+You're free to read, learn from, and use the code for personal and other
+noncommercial purposes. **Commercial use, including selling Cipher or any
+version of it, is not allowed without my permission.**
+
+For commercial licensing, contact me through GitHub.
+
+Copyright (c) 2026 Sedat Ali Mengi
