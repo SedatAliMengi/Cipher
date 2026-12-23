@@ -1,0 +1,173 @@
+.lib-page {
+  container-type: inline-size;
+}
+
+.lib-loading {
+  color: var(--text-2);
+}
+
+.lib-error {
+  margin-bottom: var(--s4);
+}
+
+.lib-error .button {
+  margin-top: var(--s2);
+}
+
+.lib-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+}
+
+.lib-tools .search {
+  flex: 1 1 240px;
+}
+
+.lib-count {
+  margin-top: var(--s3);
+  color: var(--text-3);
+  font-size: var(--t-small);
+}
+
+.lib-group {
+  margin-top: var(--s5);
+}
+
+.lib-group h2 {
+  padding-bottom: var(--s2);
+  border-bottom: 1px solid var(--line-strong);
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+.lib-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 148px 104px auto;
+  align-items: center;
+  column-gap: var(--s4);
+  padding: 10px var(--s2) 10px var(--s3);
+  border-bottom: 1px solid var(--line);
+  /* Rows off screen aren't laid out, which keeps a thousand of them smooth */
+  content-visibility: auto;
+  contain-intrinsic-height: auto 63px;
+}
+
+.lib-row:hover {
+  background: var(--raised);
+}
+
+.lib-row:has(.lib-open:focus-visible) {
+  background: var(--raised);
+  box-shadow: inset 0 0 0 2px var(--violet-text);
+}
+
+.lib-open {
+  display: grid;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lib-open::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.lib-open:focus-visible {
+  outline: none;
+}
+
+.lib-title,
+.lib-source {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lib-title {
+  font-weight: 550;
+}
+
+.lib-source {
+  color: var(--text-3);
+  font-size: var(--t-small);
+}
+
+.lib-kind,
+.lib-when {
+  display: grid;
+  color: var(--text-2);
+  font-size: var(--t-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.lib-when {
+  text-align: right;
+}
+
+.lib-detail {
+  color: var(--text-3);
+}
+
+.lib-failed {
+  color: var(--bad);
+}
+
+/* Above the stretched open button */
+.lib-actions {
+  position: relative;
+  display: flex;
+}
+
+.lib-row:hover .lib-detail,
+.lib-row:hover .lib-source {
+  color: var(--text-2);
+}
+
+.lib-row:hover .lib-failed {
+  color: var(--bad);
+}
+
+/* Narrow window: what it is moves under the title */
+@container (max-width: 700px) {
+  .lib-row {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  .lib-open {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .lib-kind {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: var(--s3);
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .lib-when {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+
+  .lib-actions {
+    grid-column: 3;
+    grid-row: 1 / span 2;
+  }
+
+  .lib-row {
+    contain-intrinsic-height: auto 83px;
+  }
+}
+
+.lib-none {
+  margin-top: var(--s4);
+}

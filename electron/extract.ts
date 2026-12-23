@@ -1,22 +1,21 @@
 import fs from 'fs'
 import path from 'path'
-import type Anthropic from '@anthropic-ai/sdk'
 import { convert } from 'html-to-text'
 import JSZip from 'jszip'
 import mammoth from 'mammoth'
 import { PDFParse } from 'pdf-parse'
 import { PDFDocument } from 'pdf-lib'
-import { askForText } from './claude'
+import { askForText, readPieces, type ClaudeClient } from './claude'
 import { IMAGE_EXTENSIONS, isSupported, MAX_FOLDER_FILES } from './fileTypes'
-import { runPool, StoppedError, type Hooks } from './jobs'
+import type { Hooks } from './jobs'
 import type { SourceRef } from './types'
 
-export type Extracted = { text: string; method: string }
-export type ExtractContext = Hooks & { client: Anthropic; model: string; readVisuals: boolean }
+// gap says how much of the document couldn't be read
+export type Extracted = { text: string; method: string; gap?: string }
+export type ExtractContext = Hooks & { client: ClaudeClient; model: string; readVisuals: boolean }
 
-// Pages sent to Claude per request, and how many requests run at once
+// Pages sent to Claude per request
 const PAGES_PER_READ = 10
-const READ_CONCURRENCY = 3
 // Below this many characters per page, a PDF is mostly scanned images with little or no text layer
 const MIN_CHARS_PER_PAGE = 100
 // Claude takes at most 5 MB of base64 per image, which is 3.75 MB of file
@@ -28,24 +27,46 @@ export async function extractSource(source: SourceRef, ctx: ExtractContext): Pro
 
   const ext = path.extname(source.path).toLowerCase()
   if (IMAGE_EXTENSIONS.includes(ext)) return extractImage(await fs.promises.readFile(source.path), ctx)
+  if (ext === '.pdf') return extractPdf(await fs.promises.readFile(source.path), ctx)
+  return readTextDocument(source.path, ext)
+}
+
+// What a file holds, found out on this computer for free: its text, and the pages Claude would have to read.
+// needsClaude means that text is missing (images, scanned PDFs), so those pages are always read.
+export type LocalFacts = { text: string; pages: number; needsClaude: boolean }
+
+export async function inspectFile(filePath: string): Promise<LocalFacts> {
+  const ext = path.extname(filePath).toLowerCase()
+  if (IMAGE_EXTENSIONS.includes(ext)) {
+    checkImage(await fs.promises.readFile(filePath))
+    return { text: '', pages: 1, needsClaude: true }
+  }
+  if (ext !== '.pdf') return { text: (await readTextDocument(filePath, ext)).text, pages: 0, needsClaude: false }
+
+  const buffer = await fs.promises.readFile(filePath)
+  const parsed = await readPdfText(buffer).catch(() => null)
+  if (parsed && !isScanned(parsed)) return { text: parsed.text, pages: parsed.pages, needsClaude: false }
+  return { text: '', pages: (await openPdf(buffer)).pageCount, needsClaude: true }
+}
+
+// Every type that can be read completely without Claude
+async function readTextDocument(filePath: string, ext: string): Promise<Extracted> {
   switch (ext) {
-    case '.pdf':
-      return extractPdf(await fs.promises.readFile(source.path), ctx)
     case '.docx':
-      return { text: (await mammoth.extractRawText({ path: source.path })).value, method: 'Word document' }
+      return { text: (await mammoth.extractRawText({ path: filePath })).value, method: 'Word document' }
     case '.pptx':
-      return { text: await extractPptx(source.path), method: 'PowerPoint slides and notes' }
+      return { text: await extractPptx(filePath), method: 'PowerPoint slides and notes' }
     case '.xlsx':
-      return extractXlsx(source.path)
+      return extractXlsx(filePath)
     case '.epub':
-      return { text: await extractEpub(source.path), method: 'EPUB book' }
+      return { text: await extractEpub(filePath), method: 'EPUB book' }
     case '.html':
     case '.htm':
-      return { text: htmlToText(await readText(source.path)), method: 'HTML file' }
+      return { text: htmlToText(decodeHtml(await fs.promises.readFile(filePath))), method: 'HTML file' }
     case '.txt':
     case '.md':
     case '.csv':
-      return { text: await readText(source.path), method: 'text file' }
+      return { text: await readText(filePath), method: 'text file' }
     default:
       throw new Error(`Unsupported file type: ${ext || 'no extension'}`)
   }
@@ -70,7 +91,29 @@ export async function listSupportedFiles(dir: string): Promise<{ files: string[]
 }
 
 async function readText(filePath: string): Promise<string> {
-  return (await fs.promises.readFile(filePath, 'utf8')).replace(/^﻿/, '')
+  return decodeText(await fs.promises.readFile(filePath))
+}
+
+// UTF-8 or UTF-16 when the file says so or fits, otherwise the encoding it declares, otherwise Turkish Windows text
+export function decodeText(bytes: Buffer, declared = ''): string {
+  const mark = bytes.toString('hex', 0, 3)
+  if (mark.startsWith('fffe')) return new TextDecoder('utf-16le').decode(bytes)
+  if (mark.startsWith('feff')) return new TextDecoder('utf-16be').decode(bytes)
+
+  const text = new TextDecoder().decode(bytes)
+  const broken = text.match(/\ufffd/g)?.length ?? 0
+  // A damaged character or two in a UTF-8 file doesn't make it another encoding
+  if (!broken || mark === 'efbbbf' || broken < (text.match(/[^\x00-\x7f]/g)?.length ?? 0) / 10) return text
+  try {
+    return new TextDecoder(/^(utf-?8)?$/i.test(declared) ? 'windows-1254' : declared).decode(bytes)
+  } catch {
+    // An encoding name that doesn't exist
+    return new TextDecoder('windows-1254').decode(bytes)
+  }
+}
+
+function decodeHtml(bytes: Buffer, declared?: string): string {
+  return decodeText(bytes, declared ?? /<meta[^>]+charset\s*=\s*["']?([\w-]+)/i.exec(bytes.toString('latin1', 0, 4096))?.[1])
 }
 
 // --- PDFs and images -------------------------------------------------------------
@@ -78,13 +121,16 @@ async function readText(filePath: string): Promise<string> {
 async function extractPdf(buffer: Buffer, ctx: ExtractContext): Promise<Extracted> {
   const parsed = await readPdfText(buffer).catch(() => null)
   if (!parsed) {
-    return { text: await readPdfWithClaude(buffer, ctx), method: "PDF read by Claude (its text couldn't be extracted locally)" }
+    return { ...(await readPdfWithClaude(buffer, ctx)), method: "PDF read by Claude (its text couldn't be extracted locally)" }
   }
-  const scanned = parsed.text.trim().length < MIN_CHARS_PER_PAGE * Math.max(parsed.pages, 1)
+  const scanned = isScanned(parsed)
   if (!scanned && !ctx.readVisuals) return { text: parsed.text, method: 'PDF text' }
 
-  const text = await readPdfWithClaude(buffer, ctx)
-  return { text, method: scanned ? 'scanned PDF, read by Claude' : 'PDF read by Claude, including images and tables' }
+  return { ...(await readPdfWithClaude(buffer, ctx)), method: scanned ? 'scanned PDF, read by Claude' : 'PDF read by Claude, including images and tables' }
+}
+
+function isScanned({ text, pages }: { text: string; pages: number }): boolean {
+  return text.trim().length < MIN_CHARS_PER_PAGE * Math.max(pages, 1)
 }
 
 // The PDF's own text layer, read locally for free, with a blank line between pages
@@ -99,54 +145,67 @@ async function readPdfText(buffer: Buffer): Promise<{ text: string; pages: numbe
   }
 }
 
-// Sends the PDF in parts of PAGES_PER_READ pages, so each request only pays for the pages it reads
-async function readPdfWithClaude(buffer: Buffer, ctx: ExtractContext): Promise<string> {
+type PageRange = { first: number; count: number }
+
+// Sends the PDF in parts of PAGES_PER_READ pages, so each request only pays for the pages it reads.
+// Pages that can't be read leave a line saying so in the text.
+async function readPdfWithClaude(buffer: Buffer, ctx: ExtractContext): Promise<{ text: string; gap?: string }> {
   const { pdf, pageCount } = await openPdf(buffer)
-  // pdf-lib can't decrypt, so pages copied out of an encrypted PDF would be unreadable
-  if (pdf.isEncrypted) {
-    throw new Error('This PDF is encrypted, so its pages can\'t be sent to Claude. Save an unprotected copy (for example with "Print to PDF") and try again.')
-  }
-  const starts = Array.from({ length: Math.ceil(pageCount / PAGES_PER_READ) }, (_, i) => i * PAGES_PER_READ)
+  const ranges = pageRanges(1, pageCount, PAGES_PER_READ)
   let read = 0
   ctx.onProgress(`Reading pages with Claude… 0 of ${pageCount}`, 0, pageCount)
 
-  const parts = await runPool(starts, READ_CONCURRENCY, async (start) => {
-    if (ctx.shouldStop()) throw new StoppedError()
-    const end = Math.min(start + PAGES_PER_READ, pageCount)
-    const part = await PDFDocument.create()
-    const pages = await part.copyPages(pdf, Array.from({ length: end - start }, (_, i) => start + i))
-    for (const page of pages) part.addPage(page)
-    const data = Buffer.from(await part.save()).toString('base64')
+  const outcomes = await readPieces(
+    ranges,
+    (range) => readPages(pdf, range, ctx),
+    ({ first, count }) => pageRanges(first, count, Math.ceil(count / 2)),
+    ({ count }) => {
+      read += count
+      ctx.onProgress(`Reading pages with Claude… ${read} of ${pageCount}`, read, pageCount)
+    }
+  )
 
-    const text = await askForText(ctx.client, ctx.model, [
-      { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } },
-      { type: 'text', text: transcribePrompt('these PDF pages', start + 1) },
-    ])
-    read += end - start
-    ctx.onProgress(`Reading pages with Claude… ${read} of ${pageCount}`, read, pageCount)
-    return text
-  })
-  return parts.join('\n\n')
+  const failed = outcomes.filter((o) => 'error' in o)
+  if (failed.length === outcomes.length) throw failed[0].error
+  const missing = failed.reduce((total, { piece }) => total + piece.count, 0)
+  return {
+    text: outcomes.map((o) => ('error' in o ? `[${pagesLabel(o.piece)} could not be read]` : o.result)).join('\n\n'),
+    ...(missing && { gap: `${missing} of ${pageCount} pages couldn't be read.` }),
+  }
+}
+
+function pageRanges(first: number, count: number, size: number): PageRange[] {
+  return Array.from({ length: Math.ceil(count / size) }, (_, i) => ({ first: first + i * size, count: Math.min(size, count - i * size) }))
+}
+
+const pagesLabel = ({ first, count }: PageRange) => (count === 1 ? `Page ${first}` : `Pages ${first} to ${first + count - 1}`)
+
+async function readPages(pdf: PDFDocument, { first, count }: PageRange, ctx: ExtractContext): Promise<string> {
+  const part = await PDFDocument.create()
+  const pages = await part.copyPages(pdf, Array.from({ length: count }, (_, i) => first - 1 + i))
+  for (const page of pages) part.addPage(page)
+  const data = Buffer.from(await part.save()).toString('base64')
+  return askForText(ctx.client, ctx.model, [
+    { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } },
+    { type: 'text', text: transcribePrompt('these PDF pages', first) },
+  ])
 }
 
 // pdf-lib accepts some broken files and only fails once their pages are read, so both steps share one check
 async function openPdf(buffer: Buffer): Promise<{ pdf: PDFDocument; pageCount: number }> {
-  try {
-    const pdf = await PDFDocument.load(buffer, { ignoreEncryption: true })
-    const pageCount = pdf.getPageCount()
-    if (pageCount > 0) return { pdf, pageCount }
-  } catch {
-    // reported below
+  const opened = await PDFDocument.load(buffer, { ignoreEncryption: true })
+    .then((pdf) => ({ pdf, pageCount: pdf.getPageCount() }))
+    .catch(() => null)
+  if (!opened?.pageCount) throw new Error("This PDF couldn't be opened. It may be damaged.")
+  // pdf-lib can't decrypt, so pages copied out of an encrypted PDF would be unreadable
+  if (opened.pdf.isEncrypted) {
+    throw new Error('This PDF is encrypted, so its pages can\'t be sent to Claude. Save an unprotected copy (for example with "Print to PDF") and try again.')
   }
-  throw new Error("This PDF couldn't be opened. It may be damaged.")
+  return opened
 }
 
 async function extractImage(buffer: Buffer, ctx: ExtractContext): Promise<Extracted> {
-  const mediaType = imageType(buffer)
-  if (!mediaType) throw new Error("This isn't a PNG, JPEG, WebP or GIF image. Open it in an image editor, save it as JPEG or PNG, and try again.")
-  if (Math.ceil(buffer.length / 3) * 4 > MAX_IMAGE_BASE64) {
-    throw new Error('Images must be smaller than 3.75 MB. Save it as a JPEG or scale it down, then try again.')
-  }
+  const mediaType = checkImage(buffer)
   ctx.onProgress('Reading the image with Claude…', 0, 1)
   const text = await askForText(ctx.client, ctx.model, [
     { type: 'image', source: { type: 'base64', media_type: mediaType, data: buffer.toString('base64') } },
@@ -156,8 +215,20 @@ async function extractImage(buffer: Buffer, ctx: ExtractContext): Promise<Extrac
   return { text, method: 'image, read by Claude' }
 }
 
+// The image's type, after checking that Claude can take it
+function checkImage(buffer: Buffer): ImageType {
+  const mediaType = imageType(buffer)
+  if (!mediaType) throw new Error("This isn't a PNG, JPEG, WebP or GIF image. Open it in an image editor, save it as JPEG or PNG, and try again.")
+  if (Math.ceil(buffer.length / 3) * 4 > MAX_IMAGE_BASE64) {
+    throw new Error('Images must be smaller than 3.75 MB. Save it as a JPEG or scale it down, then try again.')
+  }
+  return mediaType
+}
+
+type ImageType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
+
 // The real format, from the file's first bytes: a photo named .png is often a JPEG, and Claude rejects a mismatched type
-export function imageType(buffer: Buffer): 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | null {
+export function imageType(buffer: Buffer): ImageType | null {
   const startsWith = (...bytes: number[]) => bytes.every((b, i) => buffer[i] === b)
   const text = (from: number, to: number) => buffer.toString('latin1', from, to)
   if (startsWith(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return 'image/png'
@@ -200,8 +271,9 @@ async function extractUrl(url: string, ctx: ExtractContext): Promise<Extracted> 
   if (type.includes('application/pdf')) return extractPdf(Buffer.from(await response.arrayBuffer()), ctx)
   if (type.startsWith('image/')) return extractImage(Buffer.from(await response.arrayBuffer()), ctx)
   if (!/html|text\/plain/.test(type)) throw new Error(`${url} isn't a web page (${type.split(';')[0] || 'unknown type'}).`)
-  const body = await response.text()
-  return { text: type.includes('html') ? htmlToText(body) : body, method: 'web page' }
+  const body = Buffer.from(await response.arrayBuffer())
+  const charset = /charset\s*=\s*["']?([\w-]+)/i.exec(type)?.[1]
+  return { text: type.includes('html') ? htmlToText(decodeHtml(body, charset)) : decodeText(body, charset), method: 'web page' }
 }
 
 // The page's main content: the first of <article>, <main> or <body> with real text, without menus, footers or images

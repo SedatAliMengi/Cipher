@@ -1,0 +1,414 @@
+import { chunkText } from './aiData'
+import { askForJson, isOutage, readPieces, WholeDocumentError, type ClaudeClient, type JsonSchema } from './claude'
+import { createQuoteFinder, knownNumbers, unknownNumbers } from './evidence'
+import { normalizeText } from './formats'
+import type { Hooks } from './jobs'
+import type { DocumentData, DocumentMode } from './types'
+
+// Longer documents are read in parts of about this many characters. That is 25,000 tokens of English and 40,000 of Turkish,
+// well inside what every Claude model can read, and small enough for a part's result to fit in one reply.
+const PART_CHARS = 100_000
+// The most results (as JSON) merged by one request; more are merged in groups first
+const MERGE_CHARS = 250_000
+// A part whose result doesn't fit in one reply is halved, but never when it's shorter than this
+const MIN_SPLIT_CHARS = 15_000
+
+// Fields with something to add from every part, when the parts are put together without Claude
+const JOINED_TEXTS = ['summary', 'methodology', 'sample_and_data', 'findings', 'implications', 'limitations', 'future_research']
+
+type ModeSpec = {
+  prompt: string
+  fields: Record<string, JsonSchema>
+  // Only for modes that reject unsuitable documents: what to check, and what the user is told
+  suitable?: { check: string; rejection: string; advice: string }
+  mergeRules: string[]
+  // The most entries a list may have. The API can't enforce this, so longer lists are cut.
+  limits: Record<string, number>
+  // Lists that must stay complete: joined here instead of by Claude. The function says when two entries are the same.
+  joined: Record<string, (entry: string) => string>
+  // Lists whose entries carry a quote, which is checked against the document
+  quoted?: string[]
+  // Fields where text with a number the document doesn't contain is taken out
+  exact?: string[]
+}
+
+type Result = Record<string, unknown>
+
+// What an entry is about: without one of these, the rest of it is worth nothing
+const CORE_PARTS = ['fact', 'result', 'value', 'values']
+
+const text = (description: string): JsonSchema => ({ type: 'string', description })
+const list = (description: string, items: JsonSchema = { type: 'string' }): JsonSchema => ({ type: 'array', description, items })
+const object = (properties: Record<string, JsonSchema>): JsonSchema => ({
+  type: 'object',
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false,
+})
+
+const MODES: Record<DocumentMode, ModeSpec> = {
+  'knowledge-base': {
+    prompt: `You are building an entry for a knowledge base that people and AI systems will search. Someone who only finds one entry of it must still understand that entry.
+
+- Every fact, concept and entity stands on its own: name the subject instead of writing "it", "the company" or "this method".
+- Prefer specific facts (who, what, when, how much, under which condition) over general statements. One fact per entry.
+- Cover the whole document, not only its beginning. Leave out trivia, advertising and boilerplate.`,
+    fields: {
+      main_topic: text('The primary subject of the document, in a few words'),
+      summary: text('Summary of the document in 2-3 paragraphs. Start with its most important point.'),
+      key_facts: list(
+        'The facts worth remembering, most important first. About 8 to 25, depending on how much the document says.',
+        object({ fact: text('The fact, in one clear sentence'), quote: text('The sentence or sentences in the document that state it, copied word for word') })
+      ),
+      key_concepts: list('Important terms and ideas', object({ term: text('Name of the concept'), definition: text('What it means in this document, in one or two sentences') })),
+      entities: list(
+        'The people, organizations, places, products, laws and works that matter in the document. Not every name that is mentioned, and never a date.',
+        object({
+          name: text('Full name as the document writes it'),
+          type: { type: 'string', enum: ['person', 'organization', 'place', 'product', 'law', 'work', 'event', 'other'] },
+          role: text('Who or what it is, and its part in the document, in one sentence'),
+        })
+      ),
+      connections_to_other_topics: list('Related fields or topics, each with a few words on how it relates'),
+      questions_raised: list('Questions the document leaves open. Never questions it answers.'),
+    },
+    mergeRules: [
+      'Keep at most 60 key_facts, 40 key_concepts, 30 entities, 15 connections_to_other_topics and 15 questions_raised: the most important ones, from every part.',
+      'Copy every quote exactly. Leave out questions_raised that another part answers.',
+    ],
+    limits: {},
+    joined: {},
+    quoted: ['key_facts'],
+    exact: ['key_facts'],
+  },
+
+  'student-summary': {
+    prompt: `You are a tutor explaining a document to a 16-year-old student who has never heard of this topic before. Use short sentences. Use everyday words. Cut all academic jargon. If you must use a technical term, immediately explain it in brackets in plain words.
+
+Simple never means wrong: keep every number, name and condition correct, and leave something out rather than bend it.`,
+    fields: {
+      title: text('The topic in plain words, max 10 words'),
+      difficulty_level: { type: 'string', enum: ['Beginner', 'Intermediate', 'Advanced'] },
+      one_liner: text('The whole document in one simple sentence a 16-year-old would understand'),
+      summary: text('3-5 short paragraphs, each max 3 sentences. Write like you are texting a smart friend. No academic tone. No long words. Build it up: each paragraph uses only what came before.'),
+      why_it_matters: text('One or two sentences on why anyone should care, with an example from everyday life'),
+      comparison: text('One everyday comparison that makes the main idea click, and where the comparison stops being true'),
+      key_points: list('What to remember for a test. Short points, one sentence each, max 6 points.'),
+      common_mixups: list('Things that are easy to confuse or get wrong about this topic, each with the right version, max 4. Only ones the document makes clear.'),
+      definitions: list('Only truly necessary terms', object({ term: text('The term'), definition: text('One sentence in plain words, as if the student has never heard of it') })),
+    },
+    mergeRules: ['The summary is still 3-5 short paragraphs key_points still has at most 6 entries and common_mixups at most 4, however long the document is.', 'Keep at most 15 definitions.'],
+    limits: { key_points: 6, common_mixups: 4 },
+    joined: {},
+  },
+
+  'academic-research': {
+    prompt: `You are an expert academic research analyst. Extract structured data from an academic paper, so that a researcher can decide whether to read it and can cite it correctly.
+
+- Report what this study did and found. Keep it apart from what the authors say about other studies.
+- Keep the authors' level of certainty: "was associated with" is not "caused".
+- When the paper doesn't say something, leave the field empty instead of guessing.`,
+    fields: {
+      title: text("The paper's full title"),
+      authors: list("The paper's own authors, as printed. Not authors it cites."),
+      year: text('Year of publication, if the paper gives it'),
+      hypothesis: text('The specific claim or question the researchers were trying to prove or answer'),
+      research_type: { type: 'string', enum: ['qualitative', 'quantitative', 'mixed methods', 'literature review', 'theoretical'] },
+      methodology: text('The specific method used, e.g. randomized controlled trial, survey, case study, meta-analysis, ethnography, literature review, experiment'),
+      sample_and_data: text('Who or what was studied, how many subjects, where the data came from, and the time period covered'),
+      findings: text('What the results showed, in one or two paragraphs. Start with the answer to the research question. Include results that were not significant.'),
+      key_results: list(
+        'The main results one by one, at most 12',
+        object({ result: text('The result in one sentence, with its numbers (effect size, confidence interval, p-value) when given'), quote: text('The sentence in the paper that reports it, copied word for word') })
+      ),
+      implications: text('What the authors say the results mean in practice or for theory'),
+      key_figures: list('Every number, percentage, p-value, effect size, sample size or measurement mentioned in the paper, with a few words saying what it is'),
+      citations: list('Each reference from the bibliography in its original formatted form. Empty if the text has no bibliography.'),
+      limitations: text('Weaknesses the authors themselves admitted: methodology gaps, small sample, bias, missing variables'),
+      future_research: text('What the authors suggested should be studied next'),
+    },
+    suitable: {
+      check: 'It is suitable only if it is an actual academic paper or study: a peer-reviewed study, thesis or research article. A news article, blog post, book chapter or general document is not.',
+      rejection: "This doesn't look like an academic paper.",
+      advice: 'Academic research is made for studies, theses and research articles. Try Knowledge base or Student summary for this document.',
+    },
+    mergeRules: [
+      'The results describe one paper, so findings must cover the results from every part.',
+      'Take title, authors and year from the first part that has them. Later parts may name authors of other papers.',
+      'Keep at most 12 key_results. Copy every quote exactly.',
+    ],
+    limits: { key_results: 12 },
+    quoted: ['key_results'],
+    exact: ['key_results', 'key_figures'],
+    joined: {
+      // Signs matter in figures ("p < 0.05" and "p > 0.05", "5%" and "-5%"), so only spacing and case are ignored
+      key_figures: (figure) => figure.replace(/\s+/g, ' ').trim().toLowerCase(),
+      citations: normalizeText,
+    },
+  },
+
+  analytics: {
+    prompt: `You are a data analyst. Extract the most significant numbers, measurements and metrics from a document and explain what they mean.
+
+- Copy every number exactly as the document writes it, with its unit and currency. Never round, convert or calculate. That rules out totals, averages, shares, differences and growth rates the document doesn't state itself: to show a change, give the two numbers instead.
+- Say which period and group a number is about.
+- Only call something a cause when the document does. Two things changing together is a pattern.
+- key_metrics: at most 20 entries. Pick only the most important metrics. Do NOT list every number in the document.
+- trends, patterns, anomalies, data_sources, insights: at most 8 entries each, one concise sentence per entry.
+- visualizable_data: at most 5 datasets, only if clear time-series or categorical data exists. Otherwise leave it empty.`,
+    fields: {
+      document_type: text('What kind of data document this is, e.g. financial report, market analysis, survey results'),
+      headline: text('The single most important thing the numbers say, in one sentence with its number'),
+      period: text('The period the data covers, e.g. "January to June 2024"'),
+      key_metrics: list(
+        'The most important metrics',
+        object({
+          metric: text('Name of the metric'),
+          value: text('The actual number, percentage or measurement. Be exact.'),
+          change: text('How it changed and since when, e.g. "+6% on 2023". Only if the document says so, otherwise empty.'),
+          context: text('One sentence explaining what this number means and why it matters'),
+        })
+      ),
+      trends: list('What is increasing, decreasing or shifting over time, with specific numbers where available'),
+      patterns: list('Recurring behaviors, cycles or consistent themes found across the data'),
+      anomalies: list('Anything unusual, unexpected or inconsistent with the rest of the data, with the specific value'),
+      data_sources: list('Where the numbers came from: surveys, databases, filings, instruments, platforms, etc.'),
+      insights: list('What the data means in plain language: conclusions and consequences, each with the numbers it rests on'),
+      visualizable_data: list(
+        'Datasets that could be drawn as a chart',
+        object({ label: text('Name of the dataset, e.g. Monthly Revenue 2023'), values: list('Each data point, e.g. "Jan: $4.2M"') })
+      ),
+    },
+    suitable: {
+      check: 'It is suitable only if it contains meaningful data, statistics or measurable metrics. A novel, poem or purely narrative text without data is not.',
+      rejection: "This document doesn't contain enough data to analyze.",
+      advice: 'Analytics is made for financial and business reports, survey results, market analysis and research statistics. Try Knowledge base or Student summary for this document.',
+    },
+    mergeRules: ['The limits above apply to the combined result, not to each part.', 'Join the values of a dataset that continues from one part to the next.'],
+    limits: { key_metrics: 20, trends: 8, patterns: 8, anomalies: 8, data_sources: 8, insights: 8, visualizable_data: 5 },
+    exact: ['headline', 'key_metrics', 'trends', 'patterns', 'anomalies', 'insights', 'visualizable_data'],
+    joined: {},
+  },
+}
+
+// gap says what is missing or was done differently, for the run's note
+export async function runMode(client: ClaudeClient, model: string, mode: DocumentMode, documentText: string, hooks: Hooks): Promise<{ data: DocumentData; gap?: string }> {
+  const spec = MODES[mode]
+  const parts = splitDocument(documentText)
+  const steps = parts.length > 1 ? parts.length + 1 : 1
+  let done = 0
+  const showProgress = () => {
+    if (parts.length === 1) hooks.onProgress('Asking Claude…', done, 1)
+    else if (done < parts.length) hooks.onProgress(`Reading part ${done + 1} of ${parts.length}…`, done, steps)
+  }
+  let decided = !spec.suitable
+  const read = async (parts: string[]) =>
+    readPieces(
+      parts,
+      async (part) => {
+        const result = await readPart(client, model, spec, part, part !== documentText, !decided)
+        decided = true
+        return result
+      },
+      (part) => (part.length < MIN_SPLIT_CHARS ? [] : splitEvenly(part, 2)),
+      () => {
+        done++
+        showProgress()
+      }
+    )
+
+  showProgress()
+  // Parts go one by one until one could be read: it decides whether the document is suitable, so an unsuitable one costs no more than that
+  const outcomes: Awaited<ReturnType<typeof read>> = []
+  let next = 0
+  while (next < parts.length && !outcomes.some((o) => 'result' in o)) {
+    outcomes.push(...(await read([parts[next++]])))
+    const last = outcomes[outcomes.length - 1]
+    // With Claude down, the other parts would fail the same way
+    if ('error' in last && isOutage(last.error)) break
+  }
+  const results = () => outcomes.flatMap((o) => ('result' in o ? [o.result] : []))
+  if (!results().length) throw outcomes.flatMap((o) => ('error' in o ? [o.error] : []))[0]
+  outcomes.push(...(await read(parts.slice(next))))
+
+  const notes: string[] = []
+  const missing = outcomes.length - results().length
+  if (missing) notes.push(`${missing} of ${outcomes.length} parts couldn't be read, so what they say is missing here.`)
+  if (results().length > 1) hooks.onProgress('Putting the parts together…', steps - 1, steps)
+  const merged = await mergeResults(client, model, spec, results(), () => {
+    notes.push("The results of the parts were joined without Claude, so they may repeat themselves.")
+  })
+  hooks.onProgress('Finished', 1, 1)
+  const checked = checkEvidence(spec, applyLimits(spec, merged), documentText)
+  notes.push(...checked.notes)
+  return { data: checked.result as DocumentData, ...(notes.length && { gap: [...new Set(notes)].join(' ') }) }
+}
+
+// Parts of roughly equal size, so the last one isn't a few leftover lines
+export function splitDocument(documentText: string): string[] {
+  const count = Math.ceil(documentText.length / PART_CHARS)
+  return count > 1 ? splitEvenly(documentText, count) : [documentText]
+}
+
+// Parts end at paragraph breaks, so they get a little room to be longer than exactly equal
+function splitEvenly(documentText: string, count: number): string[] {
+  return chunkText(documentText, Math.ceil((documentText.length / count) * 1.1))
+}
+
+async function readPart(client: ClaudeClient, model: string, spec: ModeSpec, part: string, isPart: boolean, decide: boolean): Promise<Result> {
+  const { suitable } = spec
+  const schema = object(spec.fields)
+  if (!suitable || !decide) return (await askForJson(client, model, readPrompt(spec, part, isPart, false), schema)) as Result
+
+  // The decision comes first in the schema, so Claude makes it before writing any result
+  const decision = object({
+    suitable: { type: 'boolean' },
+    reason: text('One short sentence saying what the document is instead, if it is not suitable. Otherwise empty.'),
+    result: { anyOf: [schema, { type: 'null' }] },
+  })
+  const reply = (await askForJson(client, model, readPrompt(spec, part, isPart, true), decision)) as { suitable: boolean; reason: string; result: Result | null }
+  if (!reply.suitable) throw new WholeDocumentError([suitable.rejection, reply.reason.trim(), suitable.advice].filter(Boolean).join(' '))
+  if (!reply.result) throw new Error("Claude's reply had no result in it. Try again.")
+  return reply.result
+}
+
+function readPrompt(spec: ModeSpec, part: string, isPart: boolean, decide: boolean): string {
+  return [
+    spec.prompt,
+    decide && spec.suitable
+      ? `First decide whether the document is suitable. ${spec.suitable.check}${isPart ? ' You only see the beginning, so judge what kind of document it is.' : ''} If it is not suitable, set result to null: never fill it with "not applicable" entries. If it is, set suitable to true and fill in result.`
+      : '',
+    isPart
+      ? 'The text below is one part of a longer document. Use only what this part says. Where it says nothing about a field, return an empty string or an empty list.'
+      : '',
+    "Use only what the document says. Add nothing you know from elsewhere, even when you recognize the topic: no places, names, dates or numbers the document leaves out.",
+    'Write everything in the same language as the document.',
+    `Document text:\n${part}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+async function mergeResults(client: ClaudeClient, model: string, spec: ModeSpec, results: Result[], onFallback: () => void): Promise<Result> {
+  const joined = Object.fromEntries(Object.entries(spec.joined).map(([field, key]) => [field, unique(results.flatMap((r) => r[field] as string[]), key)]))
+  if (results.length === 1) return { ...results[0], ...joined }
+
+  const isJoined = ([field]: [string, unknown]) => field in joined
+  const fields = Object.fromEntries(Object.entries(spec.fields).filter((entry) => !isJoined(entry)))
+  const partial = results.map((r) => Object.fromEntries(Object.entries(r).filter((entry) => !isJoined(entry))))
+  const merged = { ...(await askToMerge(client, model, spec, object(fields), partial, onFallback)), ...joined }
+  // Same field order as a result that didn't need merging
+  return Object.fromEntries(Object.keys(spec.fields).map((field) => [field, merged[field]]))
+}
+
+async function askToMerge(client: ClaudeClient, model: string, spec: ModeSpec, schema: JsonSchema, results: Result[], onFallback: () => void): Promise<Result> {
+  const groups = groupBySize(results)
+  if (groups.length > 1) {
+    const merged: Result[] = []
+    for (const group of groups) merged.push(group.length > 1 ? await askToMerge(client, model, spec, schema, group, onFallback) : group[0])
+    // Results joined without Claude don't get shorter, so asking again could go on forever
+    return merged.length < results.length && groupBySize(merged).length < groups.length ? askToMerge(client, model, spec, schema, merged, onFallback) : joinResults(merged, onFallback)
+  }
+  try {
+    return (await askForJson(client, model, mergePrompt(spec, results), schema)) as Result
+  } catch {
+    // Whatever went wrong (or Stop), every part has been read and paid for by now
+    return joinResults(results, onFallback)
+  }
+}
+
+// The parts put together without Claude: lists after each other, texts as paragraphs, and the first answer for anything short
+function joinResults(results: Result[], onFallback: () => void): Result {
+  onFallback()
+  const join = (field: string) => {
+    const values = results.map((r) => r[field])
+    if (Array.isArray(values[0])) return [...new Map(values.flat().map((entry) => [JSON.stringify(entry), entry])).values()]
+    const texts = [...new Set((values as string[]).filter((v) => v.trim()))]
+    return JOINED_TEXTS.includes(field) ? texts.join('\n\n') : (texts[0] ?? '')
+  }
+  return Object.fromEntries(Object.keys(results[0]).map((field) => [field, join(field)]))
+}
+
+function groupBySize(results: Result[]): Result[][] {
+  const groups: Result[][] = [[]]
+  let size = 0
+  for (const result of results) {
+    const length = JSON.stringify(result).length
+    if (size && size + length > MERGE_CHARS) {
+      groups.push([])
+      size = 0
+    }
+    groups[groups.length - 1].push(result)
+    size += length
+  }
+  return groups
+}
+
+function mergePrompt(spec: ModeSpec, results: Result[]): string {
+  return `${spec.prompt}
+
+The document was too long to read at once, so each part was read separately. Below are the results, in order. Combine them into one result for the whole document.
+- Use only what the results say, and cover the whole document evenly. Don't mention the parts.
+- Copy every number, unit, name and date exactly. Never round, convert, add up or average them.
+- When several entries say the same thing, keep only the most complete one. Entries with different numbers are not the same.
+- Ignore empty fields, and entries that only say something is missing from one part.
+${spec.mergeRules.map((rule) => `- ${rule}`).join('\n')}
+- Write in the same language as the results.
+
+Results:
+${results.map((result, i) => `Part ${i + 1}: ${JSON.stringify(result)}`).join('\n\n')}`
+}
+
+function applyLimits(spec: ModeSpec, result: Result): Result {
+  const limited = Object.entries(spec.limits).map(([field, max]) => [field, (result[field] as unknown[]).slice(0, max)])
+  return { ...result, ...Object.fromEntries(limited) }
+}
+
+// Quotes that aren't in the document are taken out (the entry stays, without its proof), and so is everything built on numbers it doesn't contain
+function checkEvidence(spec: ModeSpec, result: Result, documentText: string): { result: Result; notes: string[] } {
+  const notes: string[] = []
+  const checked = { ...result }
+
+  if (spec.quoted) {
+    const isFound = createQuoteFinder(documentText)
+    let missing = 0
+    for (const field of spec.quoted) {
+      checked[field] = (result[field] as { quote: string }[]).map((entry) => {
+        if (isFound(entry.quote)) return entry
+        missing++
+        return { ...entry, quote: '' }
+      })
+    }
+    if (missing) notes.push(`${missing === 1 ? "1 quote wasn't" : `${missing} quotes weren't`} found word for word in the document, so ${missing === 1 ? 'it was' : 'they were'} left out.`)
+  }
+
+  if (spec.exact) {
+    const known = knownNumbers(documentText)
+    let removed = 0
+    const isEmpty = (value: unknown) => value === '' || (Array.isArray(value) && !value.length)
+    const clean = (value: unknown): unknown => {
+      if (typeof value === 'string') {
+        if (!unknownNumbers(value, known).length) return value
+        removed++
+        return ''
+      }
+      if (Array.isArray(value)) return value.map(clean).filter((entry) => !isEmpty(entry) && !(isRecord(entry) && CORE_PARTS.some((part) => isEmpty(entry[part]))))
+      return isRecord(value) ? Object.fromEntries(Object.entries(value).map(([part, v]) => [part, clean(v)])) : value
+    }
+    for (const field of spec.exact) checked[field] = clean(checked[field])
+    if (removed) notes.push(`${removed === 1 ? '1 statement was' : `${removed} statements were`} left out, because the document doesn't contain ${removed === 1 ? 'its number' : 'their numbers'}.`)
+  }
+  return { result: checked, notes }
+}
+
+const isRecord = (value: unknown): value is Result => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+function unique(entries: string[], key: (entry: string) => string): string[] {
+  const seen = new Set<string>()
+  return entries.filter((entry) => {
+    const k = key(entry)
+    if (!entry.trim() || seen.has(k)) return false
+    seen.add(k)
+    return true
+  })
+}

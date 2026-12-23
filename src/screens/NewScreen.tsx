@@ -1,0 +1,208 @@
+import { useEffect, useState } from 'react'
+import { MAX_FOLDER_FILES } from '../../electron/fileTypes'
+import type { ExpandedPaths, ProcessOptions, SourceRef } from '../../electron/types'
+import { Button, Checkbox, Dialog, Notice } from '../components/ui'
+import { errorMessage, formatCost, plural } from '../lib/format'
+import { useJob } from '../state/job'
+import { useNav } from '../state/nav'
+import { AddArea } from './new/AddArea'
+import { ContentPicker } from './new/ContentPicker'
+import { ModePicker } from './new/ModePicker'
+import { RunBar } from './new/RunBar'
+import { SourceList } from './new/SourceList'
+import { addUnique, fileSource, sourceKey, startLabel } from './new/sources'
+import { useEstimate } from './new/useEstimate'
+import { useFileDrop } from './new/useFileDrop'
+import './new/new.css'
+
+type Problems = { unsupported: string[]; zips: string[]; truncated: string[]; failed?: string }
+
+// Jobs expected to cost this much or more (in US dollars) are confirmed first
+const CONFIRM_FROM_USD = 1
+
+const NONE: Problems = { unsupported: [], zips: [], truncated: [] }
+
+export default function NewScreen() {
+  const { sources, setSources, mode, setMode, options, setOptions, running, stopping, progress, error, clearError, start, stop } = useJob()
+  const { go } = useNav()
+  const [problems, setProblems] = useState<Problems>(NONE)
+  const [noKey, setNoKey] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const { estimate, loading } = useEstimate(sources, mode, options)
+
+  useEffect(() => {
+    window.cipher
+      .getAppInfo()
+      .then((info) => setNoKey(!info.hasApiKey))
+      .catch(() => {})
+  }, [])
+
+  const change = (update: (current: SourceRef[]) => SourceRef[]) => {
+    setSources(update)
+    clearError()
+  }
+
+  // Folders are searched for readable files; anything left out is named
+  const addPaths = async (load: () => Promise<ExpandedPaths>) => {
+    try {
+      const { files, unsupported, truncated } = await load()
+      const zips = unsupported.filter((name) => name.toLowerCase().endsWith('.zip'))
+      change((current) => addUnique(current, files.map(fileSource)))
+      setProblems({ zips, truncated, unsupported: unsupported.filter((name) => !zips.includes(name)) })
+    } catch (err) {
+      setProblems({ ...NONE, failed: errorMessage(err) })
+    }
+  }
+
+  const dragging = useFileDrop((files) => {
+    if (running) return
+    const paths = files.map((f) => window.cipher.getFilePath(f))
+    if (paths.length) void addPaths(() => window.cipher.expandPaths(paths))
+  })
+
+  const addLink = (url: string) => {
+    change((current) => addUnique(current, [{ kind: 'url', url, name: url }]))
+    setProblems(NONE)
+  }
+
+  const setOption = <K extends keyof ProcessOptions>(name: K) => (value: ProcessOptions[K]) => {
+    setOptions({ ...options, [name]: value })
+    clearError()
+  }
+
+  const begin = () => {
+    setConfirming(false)
+    setProblems(NONE)
+    void start()
+  }
+
+  const empty = !sources.length
+  // Start waits for the estimate, so an expensive job can't slip past the confirmation
+  const waiting = loading || !estimate
+  const cost = estimate?.costUsd ?? null
+
+  return (
+    <div className="page new-page">
+      {noKey && (
+        <Notice>
+          Cipher has no Claude API key, so it can't make anything yet. Add <code>CLAUDE_API_KEY</code> to the .env file in Cipher's folder, then restart Cipher.
+        </Notice>
+      )}
+
+      {!empty && (
+        <SourceList
+          sources={sources}
+          locked={running}
+          onRemove={(source) => change((current) => current.filter((s) => sourceKey(s) !== sourceKey(source)))}
+          onRemoveAll={() => {
+            change(() => [])
+            setProblems(NONE)
+          }}
+        />
+      )}
+
+      {!running && <AddArea large={empty} onChoose={(kind) => void addPaths(() => window.cipher.pickSources(kind))} onLink={addLink} />}
+
+      {!running && (problems.failed || problems.truncated.length > 0 || problems.unsupported.length > 0 || problems.zips.length > 0) && (
+        <div className="new-problems">
+          {problems.failed && <Notice tone="error">{problems.failed}</Notice>}
+          {problems.truncated.length > 0 && (
+            <Notice>
+              Added only the first {MAX_FOLDER_FILES} files from {problems.truncated.join(', ')}, the most Cipher takes from one folder.
+            </Notice>
+          )}
+          {problems.unsupported.length > 0 && (
+            <Notice>
+              <p className="new-names">
+                Cipher can't read {plural(problems.unsupported.length, 'file')}: {problems.unsupported.join(', ')}
+              </p>
+            </Notice>
+          )}
+          {problems.zips.length > 0 && (
+            <Notice>
+              <p className="new-names">ZIP datasets are imported on the Datasets screen, so these weren't added: {problems.zips.join(', ')}</p>
+              <Button small className="new-notice-action" onClick={() => go({ screen: 'datasets' })}>
+                Go to Datasets
+              </Button>
+            </Notice>
+          )}
+        </div>
+      )}
+
+      <fieldset className="new-section" disabled={running}>
+        <legend>What to make</legend>
+        <ModePicker
+          value={mode}
+          onChange={(next) => {
+            setMode(next)
+            clearError()
+          }}
+        />
+        {mode !== 'ai-data' && sources.length > 1 && <p className="new-note">Each file gets its own result.</p>}
+      </fieldset>
+
+      {mode === 'ai-data' && (
+        <fieldset className="new-section" disabled={running}>
+          <legend>What the documents contain</legend>
+          <ContentPicker value={options.content} onChange={setOption('content')} />
+        </fieldset>
+      )}
+
+      <fieldset className="new-section" disabled={running}>
+        <legend>Options</legend>
+        <div className="new-options">
+          {mode === 'ai-data' && (
+            <>
+              <Checkbox checked={options.thorough} onChange={setOption('thorough')} hint="Up to 12 for every two or three pages instead of 6, so fewer details are left out. Adds about 60% to the cost.">
+                Make more pairs
+              </Checkbox>
+              <Checkbox checked={options.review} onChange={setOption('review')} hint="A second pass removes pairs, conversations and flawed answers that don't hold up. Adds about 40% to the cost.">
+                Double-check every pair
+              </Checkbox>
+              <Checkbox checked={options.extras} onChange={setOption('extras')} hint="Reworded questions, wrong-answer pairs and conversations. Adds about 70% to the cost.">
+                Make extra formats
+              </Checkbox>
+            </>
+          )}
+          <Checkbox checked={options.readVisuals} onChange={setOption('readVisuals')} hint="Costs roughly $0.001 per page. Scanned PDFs are always read this way.">
+            Read images, charts and tables in PDFs
+          </Checkbox>
+        </div>
+      </fieldset>
+
+      {!empty && (
+        <RunBar
+          label={startLabel(mode, sources)}
+          estimate={estimate}
+          estimating={waiting}
+          running={running}
+          stopping={stopping}
+          progress={progress}
+          error={error}
+          blocked={noKey}
+          keepsPartial={mode === 'ai-data' || sources.length > 1}
+          onStart={() => (cost === null || cost >= CONFIRM_FROM_USD ? setConfirming(true) : begin())}
+          onStop={stop}
+        />
+      )}
+
+      {confirming && (
+        <Dialog title={cost === null ? "The cost can't be estimated" : `This job costs about ${formatCost(cost)}`} onClose={() => setConfirming(false)}>
+          <p>
+            {cost === null
+              ? 'A web page usually costs a cent or two at most, but a long PDF behind a link can cost much more. You can stop the job while it runs.'
+              : "That's more than most jobs. The amount comes out of your Claude credit as the job runs."}
+          </p>
+          <div className="dialog-actions">
+            <Button onClick={() => setConfirming(false)}>Cancel</Button>
+            <Button variant="primary" onClick={begin}>
+              {startLabel(mode, sources)}
+            </Button>
+          </div>
+        </Dialog>
+      )}
+
+      {dragging && <div className="new-drop-overlay">{running ? 'Wait for this job to finish before adding more' : 'Drop to add'}</div>}
+    </div>
+  )
+}

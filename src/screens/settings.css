@@ -1,0 +1,67 @@
+.set-page {
+  max-width: 640px;
+}
+
+.set-section {
+  padding: var(--s5) 0;
+  border-top: 1px solid var(--line);
+}
+
+.set-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s3);
+  margin-bottom: var(--s3);
+}
+
+.set-head h2 {
+  font-size: var(--t-head);
+}
+
+.set-saved {
+  color: var(--good);
+  font-size: var(--t-small);
+}
+
+.set-stack {
+  display: grid;
+  justify-items: start;
+  gap: var(--s3);
+}
+
+.set-mode {
+  width: 100%;
+  max-width: 320px;
+}
+
+.set-muted {
+  color: var(--text-2);
+}
+
+.set-path {
+  max-width: 100%;
+  font-family: var(--sans);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.set-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--s2) var(--s5);
+}
+
+.set-facts dt {
+  color: var(--text-2);
+}
+
+.set-facts dd {
+  overflow-wrap: anywhere;
+}
+
+.set-total {
+  font-size: var(--t-head);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}

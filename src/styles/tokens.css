@@ -1,0 +1,51 @@
+/* Two voices: the app speaks in Instrument Sans; words from documents (quotes, answers, summaries) are set in Literata.
+   Violet is for actions. Amber is only ever the marker pen: text found in the source. */
+:root {
+  color-scheme: dark;
+
+  --ground: #17151f;
+  --sunken: #110f18;
+  --raised: #211e2c;
+  --hover: #2a2638;
+  --line: #342f45;
+  --line-strong: #4b4562;
+
+  --text: #edebf5;
+  --text-2: #b3adc6;
+  --text-3: #918aa8;
+
+  --violet: #7a70ff;
+  --violet-hover: #8d84ff;
+  --violet-text: #b0a9ff;
+  --violet-wash: rgba(122, 112, 255, 0.16);
+  --on-violet: #100d24;
+
+  --marker: #f4c553;
+  --marker-wash: rgba(244, 197, 83, 0.24);
+  --good: #7fd1a0;
+  --bad: #ff8f8f;
+  --bad-wash: rgba(255, 143, 143, 0.12);
+
+  --sans: 'Instrument Sans Variable', 'Segoe UI', sans-serif;
+  --serif: 'Literata Variable', Georgia, serif;
+
+  --t-small: 0.8125rem;
+  --t-body: 0.9375rem;
+  --t-read: 1.0625rem;
+  --t-head: 1.1875rem;
+  --t-title: 1.75rem;
+
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+  --s7: 48px;
+
+  --r-control: 7px;
+  --r-panel: 12px;
+
+  --quick: 140ms cubic-bezier(0.2, 0, 0, 1);
+  --shadow-float: 0 18px 50px rgba(6, 4, 14, 0.6);
+}
