@@ -85,7 +85,20 @@ export function unknownNumbers(text: string, known: Set<string>): string[] {
 
 export function knownNumbers(...sources: string[]): Set<string> {
   // "2019 400 people" would join into one number, so the untouched text counts too
-  return new Set(sources.flatMap((source) => [...numbers(source), ...numbers(joinThousands(source)), ...tableCells(source).flatMap(numbers)]))
+  return new Set(sources.flatMap((source) => [...numbers(source), ...numbers(joinThousands(source)), ...tableCells(source).flatMap(numbers), ...shortYears(source), ...writtenOut(source)]))
+}
+
+// "40K" and "40 thousand" also say 40,000, and "4.5 million" says 4,500,000
+function writtenOut(source: string): string[] {
+  const found = source.matchAll(/(?<![\d.,])(\d{1,3}(?:[.,]\d{1,2})?)(?:\s?(k|thousand|bin)|\s?(million|milyon)|\s?(billion|milyar))(?![\p{L}\d])/giu)
+  return [...found].map(([, n, thousand, million]) => String(Math.round(Number(n.replace(',', '.')) * (thousand ? 1e3 : million ? 1e6 : 1e9))))
+}
+
+// Years the source shortens: "1939–45" also says 1945, and "the 1970s and 80s" also says 1980
+function shortYears(source: string): string[] {
+  const ranges = [...source.matchAll(/(?<!\d)(1\d|20)(\d\d)\s?[-‐‑–—/]\s?(\d\d)(?![\d.,]*\d)/g)].filter(([, , from, to]) => Number(to) > Number(from))
+  const decades = [...source.matchAll(/(?<!\d)(1\d|20)\d0['’]?s\b[^.\n]{0,20}?(?<!\d)['’]?(\d0)['’]?s\b/g)]
+  return [...ranges.map(([, century, , to]) => century + to), ...decades.map(([, century, decade]) => century + decade)]
 }
 
 // In a row like "East,2025,960,48000" a comma separates numbers instead of belonging to one

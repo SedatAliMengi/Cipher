@@ -1,9 +1,11 @@
 import { chunkText } from './aiData'
 import { cardParts, charsPerToken, entryCount, entryRequest, isCardMode, joinEntries, topicsOf } from './cards'
-import { askForJson, describeEnd, isOutage, readPieces, WholeDocumentError, type ClaudeClient, type JsonSchema } from './claude'
+import { areDifferent, areTogether, changeBetween } from './change'
+import { askForJson, describeEnd, isOutage, readPieces, RefusalError, WholeDocumentError, type ClaudeClient, type JsonSchema } from './claude'
 import { createQuoteFinder, knownNumbers, unknownNumbers } from './evidence'
 import { normalizeText } from './formats'
 import type { Hooks } from './jobs'
+import { numberedReferences, withoutReferences } from './references'
 import type { DocumentData, DocumentMode, ProcessOptions } from './types'
 
 // Longer documents are read in parts of about this many characters. That is 25,000 tokens of English and 40,000 of Turkish,
@@ -13,6 +15,8 @@ const PART_CHARS = 100_000
 const MERGE_CHARS = 250_000
 // A part whose result doesn't fit in one reply is halved, but never when it's shorter than this
 const MIN_SPLIT_CHARS = 15_000
+// A part Claude refuses is read once more in pieces of about this size, so that only the piece it won't read is missing
+const REFUSED_PIECE_CHARS = 6000
 
 // Fields with something to add from every part, when the parts are put together without Claude
 const JOINED_TEXTS = ['summary', 'overview', 'methodology', 'sample_and_data', 'findings', 'implications', 'limitations', 'future_research']
@@ -32,8 +36,10 @@ type ModeSpec = {
   joined: Record<string, (entry: string) => string>
   // Lists whose entries carry a quote, which is checked against the document
   quoted?: string[]
-  // Fields where text with a number the document doesn't contain is taken out
+  // Fields where text with a number the document doesn't contain is taken out. In all others such a number is only pointed out,
   exact?: string[]
+  // except in these, which may use numbers of their own
+  free?: string[]
 }
 
 type Result = Record<string, unknown>
@@ -64,14 +70,14 @@ const MODES: Record<PromptMode, ModeSpec> = {
     prompt: `You are building an entry for a knowledge base that people and AI systems will search. Someone who only finds one entry of it must still understand that entry.
 
 - Every fact, concept and entity stands on its own: name the subject instead of writing "it", "the company" or "this method".
-- Prefer specific facts (who, what, when, how much, under which condition) over general statements. One fact per entry.
+- Prefer specific facts (who, what, when, how much, under which condition) over general statements. One fact per entry, and nothing in it that its quote doesn't say.
 - Cover the whole document, not only its beginning. Leave out trivia, advertising and boilerplate.`,
     fields: {
       main_topic: text('The primary subject of the document, in a few words'),
       summary: text('Summary of the document in 2-3 paragraphs. Start with its most important point.'),
       key_facts: list(
         'The facts worth remembering, most important first. About 8 to 25, depending on how much the document says.',
-        object({ fact: text('The fact, in one clear sentence'), quote: text('The sentence or sentences in the document that state it, copied word for word') })
+        object({ quote: text('The sentence or sentences in the document that state it, copied word for word'), fact: text('What the quote says, in one clear, finished sentence') })
       ),
       key_concepts: list('Important terms and ideas', object({ term: text('Name of the concept'), definition: text('What it means in this document, in one or two sentences') })),
       entities: list(
@@ -110,9 +116,10 @@ Simple never means wrong: keep every number, name and condition correct, and lea
       common_mixups: list('Things that are easy to confuse or get wrong about this topic, each with the right version, max 4. Only ones the document makes clear.'),
       definitions: list('Only truly necessary terms', object({ term: text('The term'), definition: text('One sentence in plain words, as if the student has never heard of it') })),
     },
-    mergeRules: ['The summary is still 3-5 short paragraphs key_points still has at most 6 entries and common_mixups at most 4, however long the document is.', 'Keep at most 15 definitions.'],
+    mergeRules: ['Write one comparison and one why_it_matters for the whole document. Never leave them empty.', 'The summary is still 3-5 short paragraphs. key_points still has at most 6 entries and common_mixups at most 4, however long the document is.', 'Keep at most 15 definitions.'],
     limits: { key_points: 6, common_mixups: 4 },
     joined: {},
+    free: ['why_it_matters', 'comparison'],
   },
 
   'academic-research': {
@@ -143,7 +150,7 @@ Simple never means wrong: keep every number, name and condition correct, and lea
       key_terms: list('The technical terms and theories needed to discuss the subject, at most 15', object({ term: text('The term'), definition: text('A precise definition, as this document uses it') })),
       key_results: list(
         "The main results one by one, at most 12. For a paper its own results, otherwise the most important evidence the document gives, with who found it.",
-        object({ result: text('The result in one sentence, with its numbers (effect size, confidence interval, p-value) when given'), quote: text('The sentence in the document that reports it, copied word for word') })
+        object({ quote: text('The sentence in the document that reports it, copied word for word'), result: text('The result in one sentence, with its numbers (effect size, confidence interval, p-value) when given') })
       ),
       debates: list('What is disputed, criticized or not yet known, according to the document, at most 8. One or two sentences each.'),
       hypothesis: text('Only for a study: the specific claim or question the researchers were trying to prove or answer'),
@@ -166,6 +173,7 @@ Simple never means wrong: keep every number, name and condition correct, and lea
     limits: { key_terms: 15, key_results: 12, debates: 8 },
     quoted: ['key_results'],
     exact: ['key_results', 'key_figures'],
+    free: ['citations'],
     joined: {
       // Signs matter in figures ("p < 0.05" and "p > 0.05", "5%" and "-5%"), so only spacing and case are ignored
       key_figures: (figure) => figure.replace(/\s+/g, ' ').trim().toLowerCase(),
@@ -176,11 +184,13 @@ Simple never means wrong: keep every number, name and condition correct, and lea
   analytics: {
     prompt: `You are a data analyst. Extract the most significant numbers, measurements and metrics from a document and explain what they mean.
 
-- Copy every number exactly as the document writes it, with its unit and currency. Never round, convert or calculate. That rules out totals, averages, shares, differences and growth rates the document doesn't state itself: to show a change, give the two numbers instead.
+- Copy every number exactly as the document writes it, with its unit and currency. Never round, convert or calculate. That rules out totals, averages, shares, differences and growth rates the document doesn't state itself: to show a change, give the two numbers instead. In key_metrics they go in earlier and later, and the program works out the difference. Both must come from the same table or passage, measured by the same source.
 - Say which period and group a number is about.
 - Only call something a cause when the document does. Two things changing together is a pattern.
-- key_metrics: at most 20 entries. Pick only the most important metrics. Do NOT list every number in the document.
-- trends, patterns, anomalies, data_sources, insights: at most 8 entries each, one concise sentence per entry.
+- key_metrics: at most 20 entries. Pick only the most important metrics. Do NOT list every number in the document. A metric that has numbers for several moments (months, years, before and after) is ONE entry, never one per moment: value is the latest number, earlier is the first one, later is the same number as value.
+- trends, patterns, anomalies, data_sources, insights: at most 8 entries each, one concise sentence per entry. None repeats another, in whichever list it is.
+- anomalies: only a value that stands out from the others in its own series, or two numbers for exactly the same thing, period and source that contradict each other. Numbers that agree, a rounded number next to an exact one, two sources that measure differently, spelling and layout are not anomalies. Many documents have none: then leave the list empty.
+- insights: what the numbers mean when they are read together, not one of them again.
 - visualizable_data: at most 5 datasets, only if clear time-series or categorical data exists. Otherwise leave it empty.`,
     fields: {
       document_type: text('What kind of data document this is, e.g. financial report, market analysis, survey results'),
@@ -191,13 +201,23 @@ Simple never means wrong: keep every number, name and condition correct, and lea
         object({
           metric: text('Name of the metric'),
           value: text('The actual number, percentage or measurement. Be exact.'),
-          change: text('How it changed and since when, e.g. "+6% on 2023". Only if the document says so, otherwise empty.'),
+          earlier: text('The first number of a metric the document gives for two or more moments: the number alone, copied with its unit and without its date, e.g. "$4.2M". Empty when there is only one moment.'),
+          later: text('The last number of that metric, in the same form, e.g. "$5.1M". Empty when there is only one moment.'),
+          since: text('The two moments, e.g. "2023 to 2024". Empty when there is only one moment.'),
+          change: text('How it changed and since when, e.g. "+6% on 2023". Only if the document states the change itself, otherwise empty.'),
           context: text('One sentence explaining what this number means and why it matters'),
         })
       ),
       trends: list('What is increasing, decreasing or shifting over time, with specific numbers where available'),
       patterns: list('Recurring behaviors, cycles or consistent themes found across the data'),
-      anomalies: list('Anything unusual, unexpected or inconsistent with the rest of the data, with the specific value'),
+      anomalies: list(
+        'Values that stand out from the rest of their series, or that contradict another number for the same thing',
+        object({
+          unusual: text('The number that stands out, alone, copied with its unit'),
+          usual: text('The number it stands out from or contradicts, alone, copied with its unit, e.g. the value of the month before'),
+          statement: text('One sentence saying what is unusual, with both numbers and their periods'),
+        })
+      ),
       data_sources: list('Where the numbers came from: surveys, databases, filings, instruments, platforms, etc.'),
       insights: list('What the data means in plain language: conclusions and consequences, each with the numbers it rests on'),
       visualizable_data: list(
@@ -221,7 +241,7 @@ Simple never means wrong: keep every number, name and condition correct, and lea
     prompt: `You are writing flashcards from a document, ${FOR_WHOM}.
 
 - One idea per card. When an answer has several parts, make several cards.
-- The front is a question or a term with one right answer, and it doesn't give that answer away.
+- The front is a question or a term with one right answer, and it doesn't give that answer away. Nothing that yes or no answers: ask what applies instead ("How many people may share a login?", not "Can people share a login?").
 - The back is what someone would say from memory: a few words, or one short sentence. Keep the condition, unit or name that makes it correct.
 ${ENTRY_RULES}`,
     fields: {
@@ -246,7 +266,9 @@ ${ENTRY_RULES}`,
 
 - About four out of five are choice questions with one right and three wrong options. The others are statements that are true or false, about as many of each.
 - Test understanding where the document allows it: what applies in a situation, why something happens, what the difference is. Not only what a word means.
-- Exactly one option is right, and the document settles it. The wrong ones are clearly wrong to someone who knows the document, and believable to someone who doesn't: the same kind of thing, about the same length, written in the same style.
+- Ask for a reason only when the document gives it as the reason. Two things in one sentence aren't cause and effect.
+- Exactly one option is right, and the document settles it. The wrong ones are clearly wrong to someone who knows the document, and believable to someone who doesn't: the same kind of thing, about the same length, written in the same style, and possible in that time, place and field. Take them from the document where you can: another person, date, amount or rule it mentions. No two of them may mean the same ("a week", "seven days").
+- The right option must not stand out by its length or detail. Keep it as short as it can be, without explaining it; that belongs in the explanation. When it has to be long, make at least one wrong option just as long and detailed.
 - Never use "all of the above", "none of the above" or an option that combines others. Don't number the options.
 - A true or false statement is one plain claim, without "not" and without tricks. A false one is wrong in one thing that matters.
 - The explanation says in one or two short sentences why the answer is right. Never refer to options by letter or position.
@@ -284,6 +306,8 @@ export async function runMode(
   hooks: Hooks
 ): Promise<{ data: DocumentData; gap?: string }> {
   const spec = MODES[mode]
+  const wholeText = documentText
+  documentText = textFor(mode, wholeText)
   const parts = splitDocument(documentText, isCardMode(mode) ? cardParts(mode, amount, documentText.length, charsPerToken(documentText)) : 1)
   const wanted = isCardMode(mode) ? entryCount(mode, amount, documentText.length) : 0
   const steps = parts.length > 1 ? parts.length + 1 : 1
@@ -293,6 +317,8 @@ export async function runMode(
     else if (done < parts.length) hooks.onProgress(`Reading part ${done + 1} of ${parts.length}…`, done, steps)
   }
   let decided = !spec.suitable
+  // Pieces of a refused part, which aren't tried a second time
+  const refused = new Set<string>()
   let topics: string[] = []
   // Every part writes its share, by length
   const extra = (part: string) => (isCardMode(mode) ? entryRequest(mode, Math.ceil((wanted * part.length) / documentText.length), topics) : '')
@@ -301,11 +327,19 @@ export async function runMode(
       client,
       parts,
       async (part) => {
-        const result = await readPart(client, model, spec, part, { isPart: part !== documentText, decide: !decided, extra: extra(part) })
+        const result = await readPart(client, model, spec, part, { isPart: part !== documentText, share: partShare(part.length, documentText.length), decide: !decided, extra: extra(part) })
         decided = true
         return result
       },
-      (part) => (part.length < MIN_SPLIT_CHARS ? [] : splitEvenly(part, 2)),
+      (part, error) => {
+        if (error instanceof RefusalError) {
+          if (refused.has(part)) return []
+          const pieces = splitEvenly(part, Math.min(8, Math.ceil(part.length / REFUSED_PIECE_CHARS)))
+          pieces.forEach((piece) => refused.add(piece))
+          return pieces
+        }
+        return part.length < MIN_SPLIT_CHARS ? [] : splitEvenly(part, 2)
+      },
       () => {
         done++
         showProgress()
@@ -330,7 +364,10 @@ export async function runMode(
     if ('error' in last && isOutage(last.error)) break
   }
   const results = () => outcomes.flatMap((o) => ('result' in o ? [o.result] : []))
-  if (!results().length) throw ended ?? outcomes.flatMap((o) => ('error' in o ? [o.error] : []))[0]
+  if (!results().length) {
+    const error = ended ?? outcomes.flatMap((o) => ('error' in o ? [o.error] : []))[0]
+    throw error instanceof RefusalError ? new Error(`Claude's safety filter refused this document. That also happens with harmless ones.${REFUSAL_ADVICE[mode]}`) : error
+  }
   if (isCardMode(mode)) topics = topicsOf(results())
   // After Stop or an account error these are only counted, not sent
   if (next < parts.length) await readNext(parts.length)
@@ -338,12 +375,15 @@ export async function runMode(
   const notes: string[] = []
   const failed = outcomes.flatMap((o) => ('error' in o ? [o.error] : []))
   const notReached = failed.filter((error) => error === ended).length
-  const missing = failed.length - notReached
+  const declined = failed.filter((error) => error instanceof RefusalError).length
+  const missing = failed.length - notReached - declined
+  if (refused.size > declined) notes.push("Claude's safety filter refused part of the document at first, so it was read again in smaller pieces. That cost more than expected.")
+  if (declined) notes.push(`Claude's safety filter refused ${declined} of ${outcomes.length} parts of the document, so what they say is missing here. That also happens with harmless texts.`)
   if (notReached) notes.push(describeEnd(ended, notReached, outcomes.length, 'parts'))
   if (missing) notes.push(`${missing} of ${outcomes.length} parts couldn't be read, so what they say is missing here.`)
   if (results().length > 1) hooks.onProgress('Putting the parts together…', steps - 1, steps)
   if (isCardMode(mode)) {
-    const joined = joinEntries(mode, results(), documentText, wanted)
+    const joined = joinEntries(mode, results(), wholeText, wanted)
     hooks.onProgress('Finished', 1, 1)
     return withNotes(joined.data, [...notes, ...joined.notes])
   }
@@ -351,11 +391,47 @@ export async function runMode(
     notes.push("The results of the parts were joined without Claude, so they may repeat themselves.")
   })
   hooks.onProgress('Finished', 1, 1)
-  const checked = checkEvidence(spec, applyLimits(spec, merged), documentText)
-  return withNotes(checked.result as DocumentData, [...notes, ...checked.notes])
+  const checked = checkEvidence(spec, applyLimits(spec, merged), wholeText)
+  return withNotes(finishers[mode]?.(checked.result, wholeText) ?? (checked.result as DocumentData), [...notes, ...checked.notes])
+}
+
+// What Claude reads. A list of sources costs a lot and says nothing about the subject; only the in-depth explanation cites from it.
+export const textFor = (mode: DocumentMode, documentText: string): string => (mode === 'academic-research' ? documentText : withoutReferences(documentText))
+
+const REFUSAL_ADVICE: Record<PromptMode, string> = {
+  'knowledge-base': ' Simple summary, Flashcards or Quiz may still work.',
+  'academic-research': ' Simple summary, Flashcards or Quiz may still work.',
+  analytics: ' Simple summary, Flashcards or Quiz may still work.',
+  'student-summary': ' Flashcards or Quiz may still work.',
+  flashcards: ' Simple summary or Quiz may still work.',
+  quiz: ' Simple summary or Flashcards may still work.',
+}
+
+// What is added on this computer once a result is complete
+const finishers: Partial<Record<PromptMode, (result: Result, documentText: string) => DocumentData>> = {
+  // Claude tends to stop halfway through a long list of references
+  'academic-research': (result, documentText) => {
+    const listed = result.research_type === 'not a study' ? [] : numberedReferences(documentText)
+    return { ...result, citations: listed.length > (result.citations as string[]).length ? listed : result.citations } as DocumentData
+  },
+  analytics: (result, documentText) => {
+    const metrics = (result.key_metrics as Record<string, string>[]).map(({ earlier, later, since, ...metric }) => {
+      const difference = areTogether(earlier, later, documentText) ? changeBetween(earlier, later) : ''
+      const calculated = difference && since ? `${difference.replace(' (calculated)', '')}, ${since} (calculated)` : difference
+      // Two numbers in a row aren't a change yet
+      const isStated = /%|\bpoints?\b|\bpp\b/i.test(metric.change) || !metric.change.includes(earlier.trim())
+      return { ...metric, change: (metric.change && isStated) || !calculated ? metric.change : calculated }
+    })
+    // Claude also lists spelling slips and numbers that agree, whatever the instructions say
+    const anomalies = (result.anomalies as Record<string, string>[]).filter((a) => a.statement && areDifferent(a.unusual, a.usual)).map((a) => a.statement)
+    return { ...result, key_metrics: metrics, anomalies } as unknown as DocumentData
+  },
 }
 
 const withNotes = (data: DocumentData, notes: string[]) => ({ data, ...(notes.length && { gap: [...new Set(notes)].join(' ') }) })
+
+// Parts write somewhat more than their share, so there is something to choose from when they are combined
+export const partShare = (chars: number, total: number): number => Math.min(1, Math.max(0.2, (1.5 * chars) / total))
 
 // Parts of roughly equal size, so the last one isn't a few leftover lines
 export function splitDocument(documentText: string, atLeast = 1): string[] {
@@ -369,7 +445,8 @@ function splitEvenly(documentText: string, count: number): string[] {
 }
 
 // extra: what this one request asks for on top of the mode's instructions
-type PartRequest = { isPart: boolean; decide: boolean; extra: string }
+// share: how much of a whole document's result this part should give, from 0 to 1
+type PartRequest = { isPart: boolean; share: number; decide: boolean; extra: string }
 
 async function readPart(client: ClaudeClient, model: string, spec: ModeSpec, part: string, request: PartRequest): Promise<Result> {
   const { suitable } = spec
@@ -388,7 +465,7 @@ async function readPart(client: ClaudeClient, model: string, spec: ModeSpec, par
   return reply.result
 }
 
-function readPrompt(spec: ModeSpec, part: string, { isPart, decide, extra }: PartRequest): string {
+function readPrompt(spec: ModeSpec, part: string, { isPart, share, decide, extra }: PartRequest): string {
   return [
     spec.prompt,
     decide && spec.suitable
@@ -396,6 +473,10 @@ function readPrompt(spec: ModeSpec, part: string, { isPart, decide, extra }: Par
       : '',
     isPart
       ? 'The text below is one part of a longer document. Use only what this part says. Where it says nothing about a field, return an empty string or an empty list.'
+      : '',
+    // The cards of all parts are counted out and joined as they are
+    isPart && !extra && share < 1
+      ? `The results of all parts are combined into one afterwards, and what doesn't matter for the whole document is dropped then. So write about ${Math.round(share * 100)}% of the entries and text that a complete document would get, and choose what matters most. Only lists that ask for every one of something stay complete.`
       : '',
     extra,
     "Use only what the document says. Add nothing you know from elsewhere, even when you recognize the topic: no places, names, dates or numbers the document leaves out.",
@@ -495,10 +576,14 @@ function checkEvidence(spec: ModeSpec, result: Result, documentText: string): { 
   const checked = { ...result }
 
   if (spec.quoted) {
+    // A sentence that trails off halfway ("Users must give 30 days... Previews may change") is worth nothing
+    const isBroken = (entry: Result) => CORE_PARTS.some((part) => typeof entry[part] === 'string' && /(?:\.\.\.|…)\s*\S/.test(entry[part] as string) && !documentText.includes(entry[part] as string))
+    const whole = (field: string) => (checked[field] as Result[]).filter((entry) => !isBroken(entry))
+    for (const field of spec.quoted) checked[field] = whole(field)
     const isFound = createQuoteFinder(documentText)
     let missing = 0
     for (const field of spec.quoted) {
-      checked[field] = (result[field] as { quote: string }[]).map((entry) => {
+      checked[field] = (checked[field] as { quote: string }[]).map((entry) => {
         if (isFound(entry.quote)) return entry
         missing++
         return { ...entry, quote: '' }
@@ -522,6 +607,15 @@ function checkEvidence(spec: ModeSpec, result: Result, documentText: string): { 
     }
     for (const field of spec.exact) checked[field] = clean(checked[field])
     if (removed) notes.push(`${removed === 1 ? '1 statement was' : `${removed} statements were`} left out, because the document doesn't contain ${removed === 1 ? 'its number' : 'their numbers'}.`)
+  }
+
+  const known = knownNumbers(documentText)
+  const checkedAlready = [...(spec.exact ?? []), ...(spec.free ?? [])]
+  const texts = (value: unknown): string[] => (typeof value === 'string' ? [value] : typeof value === 'object' && value ? Object.values(value).flatMap(texts) : [])
+  const doubtful = [...new Set(Object.entries(checked).flatMap(([field, value]) => (checkedAlready.includes(field) ? [] : texts(value).flatMap((t) => unknownNumbers(t, known)))))]
+  if (doubtful.length) {
+    const shown = doubtful.slice(0, 5).join(', ') + (doubtful.length > 5 ? ` and ${doubtful.length - 5} more` : '')
+    notes.push(`Check ${doubtful.length === 1 ? 'this number' : 'these numbers'} before you use ${doubtful.length === 1 ? 'it' : 'them'}, because the document doesn't write ${doubtful.length === 1 ? 'it' : 'them'} that way: ${shown}.`)
   }
   return { result: checked, notes }
 }

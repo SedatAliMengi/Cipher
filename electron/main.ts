@@ -34,7 +34,13 @@ const spending = createSpending(path.join(app.getPath('userData'), 'spending.jso
 
 let win: BrowserWindow | null = null
 let jobRunning = false
+// Told when the running job has ended and its result is saved
+let onJobEnd: (() => void) | null = null
 let stopRequested = false
+const CLOSING_LABEL = 'Saving what is finished, then Cipher closes…'
+// How long a stopped job gets to save what is finished before Cipher closes. What Claude is writing at that moment comes in first.
+const CLOSING_MS = 60_000
+let closing = false
 // The window only ever gets to see this path, never to choose one
 let lastSaved: string | null = null
 
@@ -60,7 +66,7 @@ const handlers: Omit<CipherApi, 'getFilePath' | 'onProgress'> = {
     stopRequested = false
     const hooks: Hooks = {
       onProgress: (label, done, total) => {
-        if (win && !win.isDestroyed()) win.webContents.send('progress', { label, done, total })
+        if (win && !win.isDestroyed()) win.webContents.send('progress', { label: closing ? CLOSING_LABEL : label, done, total })
       },
       shouldStop: () => stopRequested,
     }
@@ -74,6 +80,7 @@ const handlers: Omit<CipherApi, 'getFilePath' | 'onProgress'> = {
       return await saveFinished({ ...output, origin: 'run' })
     } finally {
       jobRunning = false
+      onJobEnd?.()
     }
   },
   async stop() {
@@ -242,6 +249,8 @@ function createWindow() {
     },
   })
   win = window
+  closing = false
+  onJobEnd = null
   window.setMenuBarVisibility(false)
   window.once('ready-to-show', () => window.show())
 
@@ -259,22 +268,29 @@ function createWindow() {
 
   let asking = false
   window.on('close', (event) => {
-    if (!jobRunning) return
+    // Closing a second time doesn't wait any longer
+    if (!jobRunning || closing) return
     event.preventDefault()
     if (asking) return
     asking = true
     void ask({
       type: 'warning',
       message: 'Cipher is still working',
-      detail: 'If you close it now, the job stops and its result is lost. Claude still charges for what it has already done.',
-      buttons: ['Keep running', 'Close anyway'],
+      detail: 'If you close it now, the job stops. Finished files and finished parts of a long document are kept in your Library, the rest is lost. Claude still charges for what it has already done.',
+      buttons: ['Keep running', 'Stop and close'],
       defaultId: 0,
       cancelId: 0,
     }).then((choice) => {
       asking = false
       if (choice !== 1) return
+      const close = () => window.isDestroyed() || window.destroy()
+      // It may have finished while the question was open
+      if (!jobRunning) return close()
       stopRequested = true
-      window.destroy()
+      closing = true
+      window.webContents.send('progress', { label: CLOSING_LABEL, done: 0, total: 0 })
+      onJobEnd = close
+      setTimeout(close, CLOSING_MS)
     })
   })
   window.on('closed', () => {

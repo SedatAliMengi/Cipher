@@ -3,7 +3,7 @@ import { CHUNK_CHARS, chunkText, OVERVIEW_CHARS } from './aiData'
 import { cardParts, charsPerToken, ENTRY_TOKENS, entryCount, isCardMode, type CardMode } from './cards'
 import { inspectFile } from './extract'
 import { runPool } from './jobs'
-import { splitDocument, type PromptMode } from './modes'
+import { partShare, splitDocument, textFor, type PromptMode } from './modes'
 import { maxPairs } from './recipes'
 import type { Estimate, Mode, ProcessOptions, SourceRef } from './types'
 import { costOf, type Tokens } from './usage'
@@ -15,7 +15,8 @@ const MORE_TOKENS: Record<string, Tokens> = { 'claude-haiku-5-5': { input: 1.3, 
 
 type FileRef = Extract<SourceRef, { kind: 'file' }>
 // The lengths (in characters) of the pieces each kind of run would send. Kept instead of the text, to save memory.
-type Measured = { chunks: number[]; parts: number[]; charsPerToken: number; pages: number; needsClaude: boolean }
+// `shortParts` are the parts without the reference lists, which most modes leave out.
+type Measured = { chunks: number[]; parts: number[]; shortParts: number[]; charsPerToken: number; pages: number; needsClaude: boolean }
 
 const READ_CONCURRENCY = 4
 // With more files than this, a spread of them is read and the total is scaled up
@@ -76,7 +77,8 @@ function fileRequests(file: Measured, mode: Mode, options: ProcessOptions): Toke
 function writingRequests(file: Measured, mode: Mode, options: ProcessOptions): Tokens[] {
   if (mode === 'plain-text') return []
   if (mode === 'ai-data') return aiDataRequests(file, options)
-  return isCardMode(mode) ? cardRequests(file, mode, options) : modeRequests(file, mode)
+  if (isCardMode(mode)) return cardRequests({ ...file, parts: file.shortParts }, mode, options)
+  return modeRequests(mode === 'academic-research' ? file : { ...file, parts: file.shortParts }, mode)
 }
 
 // Every part writes its share of the cards, and they are joined without Claude
@@ -107,7 +109,8 @@ function aiDataRequests({ chunks, charsPerToken }: Measured, { review, extras, t
 // One request per part, and one that puts the parts together
 function modeRequests({ parts, charsPerToken }: Measured, mode: keyof typeof RESULT_TOKENS): Tokens[] {
   const full = RESULT_TOKENS[mode] * (4 / charsPerToken)
-  const requests = parts.map((chars) => ({ input: MODE_PROMPT + chars / charsPerToken, output: Math.min(full, 800 + (1.5 * chars) / charsPerToken) }))
+  const length = parts.reduce((total, chars) => total + chars, 0)
+  const requests = parts.map((chars) => ({ input: MODE_PROMPT + chars / charsPerToken, output: Math.min(full * partShare(chars, length), 800 + (1.5 * chars) / charsPerToken) }))
   return parts.length > 1 ? [...requests, { input: MODE_PROMPT + requests.reduce((total, r) => total + r.output, 0), output: full }] : requests
 }
 
@@ -123,7 +126,8 @@ async function measure(filePath: string): Promise<Measured> {
   const measured = inspectFile(filePath).then(({ text, pages, needsClaude }) => {
     const known = needsClaude ? 'x'.repeat(pages * SCANNED_PAGE_CHARS) : text
     if (!known.trim()) throw new Error('No text')
-    return { chunks: chunkText(known).map((c) => c.length), parts: splitDocument(known).map((p) => p.length), charsPerToken: charsPerToken(text), pages, needsClaude }
+    const lengths = (pieces: string[]) => pieces.map((piece) => piece.length)
+    return { chunks: lengths(chunkText(known)), parts: lengths(splitDocument(known)), shortParts: lengths(splitDocument(textFor('flashcards', known))), charsPerToken: charsPerToken(text), pages, needsClaude }
   })
   cache.set(filePath, { version, measured })
   // A file that couldn't be read (open in Excel, say) gets another chance next time

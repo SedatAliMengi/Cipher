@@ -101,7 +101,11 @@ function BlockView({ block }: { block: Block }) {
               <tr key={i}>
                 <th scope="row">{m.metric}</th>
                 <td>{m.value}</td>
-                {changes && <td className="res-change">{m.change}</td>}
+                {changes && (
+                  <td className="res-change">
+                    <Change text={m.change} />
+                  </td>
+                )}
                 <td>{m.context}</td>
               </tr>
             ))}
@@ -122,6 +126,17 @@ function BlockView({ block }: { block: Block }) {
     case 'answers':
       return null
   }
+}
+
+// A change Cipher worked out itself ("+57.4%, 2024 to 2025 (calculated)") shows its number first and the rest small below it
+function Change({ text }: { text: string }) {
+  const [, number, period] = /^(\S+(?: points)?)(?:, (.+))? \(calculated\)$/.exec(text) ?? []
+  if (!number) return text
+  return (
+    <>
+      <b>{number}</b> <small>{period ? `${period}, calculated` : 'calculated'}</small>
+    </>
+  )
 }
 
 function Level({ level }: { level: string }) {

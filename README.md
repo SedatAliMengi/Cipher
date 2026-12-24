@@ -19,10 +19,10 @@ It takes PDFs, Word files, slides, spreadsheets, e-books, web pages and photos o
 | **Quiz** | Multiple choice and true-or-false questions with explanations, to take in the app or to print with the answers at the end |
 | **In-depth explanation** | The subject at university level, in sections, with key terms, main results, debates and the most relevant references. A research paper also gets its question, method, sample, findings and limitations |
 | **Key facts** | Facts with the sentences that state them, terms, people, places and names, and the questions the document leaves open |
-| **Numbers** | The figures that matter, how they changed and what they mean, with charts. For reports and surveys; documents without data are turned down |
+| **Numbers** | The figures that matter, how they changed and what they mean, with charts. When the document gives an earlier and a later number, Cipher works out the change itself and marks it as calculated. For reports and surveys; documents without data are turned down |
 | **Clean text** | Just the text, tidied up, with its headings, lists and tables. Free, except for scans and images |
 
-**Checked against the document.** Every flashcard and quiz question must come with a sentence that really is in the document, and may not contain a number the document lacks, or it is left out. Quotes in Key facts and In-depth explanation are checked word for word, and statements with numbers that aren't in the document are removed there and in Numbers. The result says how many were left out. A Simple summary has no such check.
+**Checked against the document.** Every flashcard and quiz question must come with a sentence that really is in the document, and may not contain a number the document lacks, or it is left out. Quotes in Key facts and In-depth explanation are checked word for word, and statements with numbers that aren't in the document are removed there and in Numbers. The result says how many were left out. Everywhere else, a number the document doesn't contain is pointed out so you can check it; that includes the Simple summary.
 
 ### Downloads
 
@@ -55,7 +55,7 @@ It takes PDFs, Word files, slides, spreadsheets, e-books, web pages and photos o
 | **Excel** (`.xlsx`) | Every sheet as a table (up to 5,000 rows per workbook) |
 | **EPUB** e-books | Chapters in reading order |
 | **Text, Markdown, CSV** | Read as they are |
-| **HTML files and web links** | Only the page's main content, without menus, footers and scripts. Paste any `http://` or `https://` link; links to PDFs and images work too. |
+| **HTML files and web links** | Only the page's main content, without menus, footers and scripts. On Wikipedia and other wikis, language lists, categories and boxes with related articles are left out too. Paste any `http://` or `https://` link; links to PDFs and images work too. |
 | **Images** (`.png`, `.jpg`, `.webp`, `.gif`, up to 3.75 MB) | Read by Claude: text is transcribed, tables become Markdown tables, and charts and figures are described with their numbers |
 
 Everything except scanned PDFs and images is read on your computer at no cost. Reading with Claude costs roughly $0.001 per page or image.
@@ -68,9 +68,11 @@ Drop several files or a whole folder (subfolders included, up to 500 files per f
 
 - Each document gets its own result. Download one of them, or all of them together in a ZIP.
 - A file that can't be read is listed with the reason, and the rest carry on. Only a problem that would stop every file — a rejected API key, no credit left, no internet — ends the batch early.
-- **Stop** ends a run early and keeps the finished files, and the finished parts of a long document. The same goes for running out of credit or losing the connection. The result says what is missing. Scans that are still being read are only kept for clean text.
+- **Stop** ends a run early and keeps the finished files, and the finished parts of a long document. The same goes for closing Cipher during a job, running out of credit or losing the connection. The result says what is missing. Scans that are still being read are only kept for clean text.
 
-Long documents are read in full: they're split into parts and the results merged. If a part can't be read, the rest is kept and the result says what's missing.
+Long documents are read in full: they're split into parts and the results merged. If a part can't be read, the rest is kept and the result says what's missing. A part that Claude's safety filter refuses is read once more in smaller pieces, so only the refused piece is missing.
+
+Lists of references are left out of what Claude reads, because they cost a lot and say little about the subject. In-depth explanation still gets them, and Clean text keeps them.
 
 ---
 

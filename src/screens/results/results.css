@@ -581,12 +581,12 @@
 }
 
 .res-metrics tbody th {
-  width: 26%;
+  width: 22%;
   font-weight: 500;
 }
 
 .res-metrics td:nth-child(2) {
-  width: 24%;
+  width: 22%;
   color: var(--ink);
   font-family: var(--sans);
   font-size: 1.375rem;
@@ -596,7 +596,21 @@
 }
 
 .res-metrics .res-change {
-  width: 16%;
+  width: 22%;
+}
+
+.res-change b {
+  display: block;
+  font-family: var(--sans);
+  font-weight: 650;
+}
+
+.res-change small {
+  display: block;
+  color: var(--text-2);
+  font-family: var(--sans);
+  font-size: var(--t-small);
+  line-height: 1.4;
 }
 
 .res-metrics td:last-child {
@@ -696,6 +710,11 @@
     width: auto;
     padding: 0;
     border: 0;
+  }
+
+  .res-metrics tbody td:nth-child(2),
+  .res-metrics tbody .res-change {
+    width: auto;
   }
 
   .res-metrics td:nth-child(2) {

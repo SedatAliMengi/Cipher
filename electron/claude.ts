@@ -21,7 +21,8 @@ const MAX_OUTAGES = 3
 // Replies that come back as broken JSON are asked for again, up to this many times in total
 const JSON_ATTEMPTS = 3
 
-class RefusalError extends Error {}
+// Claude's safety filter also stops some harmless texts
+export class RefusalError extends Error {}
 class CutOffError extends Error {}
 // Clean text only finds out along the way whether it needs Claude
 class MissingKeyError extends Error {}
@@ -148,14 +149,14 @@ async function receive(client: ClaudeClient, params: Anthropic.MessageStreamPara
 
 type PieceOutcome<T, R> = { piece: T; result: R } | { piece: T; error: unknown }
 
-// Reads a document piece by piece, keeping what works. A piece whose reply is too long is split and tried again; one that
-// fails for another reason is reported and left out. Stop and errors that concern the whole job end it: nothing more is sent
+// Reads a document piece by piece, keeping what works. A piece whose reply is too long is split and tried again, and `split`
+// decides whether a refused one is; one that fails for another reason is reported and left out. Stop and errors that concern the whole job end it: nothing more is sent
 // in this run, `ended` says why, and the pieces that weren't reached carry that error too.
 export async function readPieces<T, R>(
   client: ClaudeClient,
   pieces: T[],
   read: (piece: T) => Promise<R>,
-  split: (piece: T) => T[],
+  split: (piece: T, error: unknown) => T[],
   onDone: (piece: T) => void
 ): Promise<{ outcomes: PieceOutcome<T, R>[]; ended?: unknown }> {
   let ended: unknown
@@ -176,7 +177,7 @@ export async function readPieces<T, R>(
         ended = client.ended
         return [{ piece, error: ended }]
       }
-      const smaller = isTooLong(error) ? split(piece) : []
+      const smaller = isTooLong(error) || error instanceof RefusalError ? split(piece, error) : []
       if (smaller.length > 1) {
         const outcomes: PieceOutcome<T, R>[] = []
         for (const part of smaller) outcomes.push(...(await readPiece(part)))

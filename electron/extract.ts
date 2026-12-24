@@ -5,7 +5,7 @@ import JSZip from 'jszip'
 import mammoth from 'mammoth'
 import { PDFParse } from 'pdf-parse'
 import { PDFDocument } from 'pdf-lib'
-import { askForText, describeEnd, readPieces, type ClaudeClient } from './claude'
+import { askForText, describeEnd, readPieces, RefusalError, type ClaudeClient } from './claude'
 import { IMAGE_EXTENSIONS, isSupported, MAX_FOLDER_FILES } from './fileTypes'
 import type { Hooks } from './jobs'
 import { addParagraphs, withoutWebMenus, type PdfPage, type TextItem } from './pdfText'
@@ -180,7 +180,7 @@ async function readPdfWithClaude(buffer: Buffer, ctx: ExtractContext): Promise<{
     ctx.client,
     ranges,
     (range) => readPages(pdf, range, ctx),
-    ({ first, count }) => pageRanges(first, count, Math.ceil(count / 2)),
+    ({ first, count }, error) => (error instanceof RefusalError ? [] : pageRanges(first, count, Math.ceil(count / 2))),
     ({ count }) => {
       read += count
       ctx.onProgress(`Reading pages with Claude… ${read} of ${pageCount}`, read, pageCount)
@@ -286,6 +286,8 @@ async function extractUrl(url: string, ctx: ExtractContext): Promise<Extracted> 
 }
 
 // type is 'application/pdf', an image type, or one that contains 'html' or is 'text/plain'
+const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+
 export async function download(url: string, ctx: ExtractContext): Promise<{ bytes: Buffer; type: string; charset?: string }> {
   let parsed: URL
   try {
@@ -307,17 +309,42 @@ export async function download(url: string, ctx: ExtractContext): Promise<{ byte
   const header = response.headers.get('content-type') ?? ''
   const type = /application\/pdf|^image\/[\w.+-]+|text\/plain|[\w/+-]*html/.exec(header)?.[0]
   if (!type) throw new Error(`${url} isn't a web page (${header.split(';')[0] || 'unknown type'}).`)
-  return { bytes: Buffer.from(await response.arrayBuffer()), type, charset: /charset\s*=\s*["']?([\w-]+)/i.exec(header)?.[1] }
+  return { bytes: await readBody(response, url), type, charset: /charset\s*=\s*["']?([\w-]+)/i.exec(header)?.[1] }
 }
+
+async function readBody(response: Response, url: string): Promise<Buffer> {
+  const pieces: Uint8Array[] = []
+  let size = 0
+  try {
+    for await (const piece of (response.body ?? []) as AsyncIterable<Uint8Array>) {
+      size += piece.length
+      if (size > MAX_DOWNLOAD_BYTES) break
+      pieces.push(piece)
+    }
+  } catch {
+    throw new Error(`The download of ${url} broke off or took too long. Try again.`)
+  }
+  if (size > MAX_DOWNLOAD_BYTES) throw new Error(`${url} is larger than ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MB, which is too big to download here.`)
+  return Buffer.concat(pieces)
+}
+
+// What Wikipedia and other wikis put around an article: languages, contents, boxes with related articles, categories.
+// The names are only this clear on a wiki; elsewhere they could stand for the text itself.
+const WIKI_JUNK = ['mw-portlet', 'vector-dropdown', 'vector-toc', 'toc', 'navbox', 'navbox-styles', 'catlinks', 'mw-editsection', 'mw-jump-link', 'sistersitebox', 'authority-control', 'printfooter', 'noprint', 'ambox']
+const isWiki = (html: string) => /<meta\b[^>]*\bcontent="MediaWiki\b/i.test(html)
+
+// Class names of the elements to leave out of a page, on top of <nav>, <footer> and the like
+export const junkClasses = (html: string): string[] => (isWiki(html) ? WIKI_JUNK : [])
 
 // The page's main content: the first of <article>, <main> or <body> with real text, without menus, footers or images
 function htmlToText(html: string): string {
   for (const base of ['article', 'main', 'body']) {
     const text = convert(html, {
       wordwrap: false,
-      baseElements: { selectors: [base] },
+      // Without this, a page that has no <article> would be taken whole, menus included
+      baseElements: { selectors: [base], returnDomByDefault: base === 'body' },
       selectors: [
-        ...['nav', 'footer', 'aside', 'form', 'script', 'style', 'noscript', 'svg', 'img'].map((selector) => ({ selector, format: 'skip' })),
+        ...['nav', 'footer', 'aside', 'form', 'script', 'style', 'noscript', 'svg', 'img', '[role=navigation]', ...junkClasses(html).map((name) => `.${name}`)].map((selector) => ({ selector, format: 'skip' })),
         { selector: 'a', options: { ignoreHref: true } },
         ...['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].map((selector) => ({ selector, options: { uppercase: false } })),
       ],

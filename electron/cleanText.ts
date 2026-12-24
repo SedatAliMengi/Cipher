@@ -5,7 +5,7 @@ import { convert } from 'html-to-text'
 import mammoth from 'mammoth'
 import { UNSPACED } from './evidence'
 import {
-  attr, decodeHtml, decodeText, download, extractImage, extractPdf, extractSource, markdownTable, paragraphs, readChapters, readSheets, readSlides, readText,
+  attr, decodeHtml, decodeText, download, extractImage, extractPdf, extractSource, junkClasses, markdownTable, paragraphs, readChapters, readSheets, readSlides, readText,
   type ExtractContext, type Extracted,
 } from './extract'
 import { HEADING_MARK, pagesToMarkdown } from './pdfText'
@@ -358,17 +358,24 @@ const BLOCKS = [
 // The same part of the page as the other modes read: the first of <article>, <main> or <body> with real text
 function htmlToMarkdown(html: string): string {
   const page = /<body\b/i.test(html) ? html : `<body>${html}</body>`
+  const junk = new Set(junkClasses(html))
   for (const base of ['article', 'main', 'body']) {
     const found: string[] = []
     convert(page, {
       baseElements: { selectors: [base], returnDomByDefault: false },
       selectors: [{ selector: base, format: 'markdown' }],
-      formatters: { markdown: (element: unknown) => void found.push(blocksOf([element as HtmlNode]).join('\n\n')) },
+      formatters: { markdown: (element: unknown) => void found.push(blocksOf([withoutJunk(element as HtmlNode, junk)]).join('\n\n')) },
     })
     const text = found.join('\n\n')
     if (text.length > 200 || base === 'body') return text
   }
   return ''
+}
+
+function withoutJunk(node: HtmlNode, junk: Set<string>): HtmlNode {
+  if (!node.children) return node
+  const isJunk = ({ attribs }: HtmlNode) => attribs?.role === 'navigation' || (attribs?.class ?? '').split(/\s+/).some((name) => junk.has(name))
+  return { ...node, children: node.children.filter((child) => !isJunk(child)).map((child) => withoutJunk(child, junk)) }
 }
 
 function blocksOf(nodes: HtmlNode[]): string[] {

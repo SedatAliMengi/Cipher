@@ -12,9 +12,10 @@ const NOUNS: Record<CardMode, [string, string]> = { flashcards: ['card', 'flashc
 const PER_PAGE: Record<CardMode, number> = { flashcards: 9, quiz: 5.5 }
 const AMOUNT: Record<Amount, number> = { few: 0.5, normal: 1, many: 2 }
 
-// Grows more slowly than the text: about 9 cards for one page, 24 for ten and 70 for a book of 400,000 characters
+// Grows more slowly than the text: about 9 cards for one page, 28 for ten and 104 for a book of 400,000 characters
 export function entryCount(mode: CardMode, amount: Amount, chars: number): number {
-  return Math.max(2, Math.round(PER_PAGE[mode] * AMOUNT[amount] * (chars / 3000) ** 0.42))
+  const pages = chars / 3000
+  return Math.max(2, Math.round(PER_PAGE[mode] * AMOUNT[amount] * pages ** (pages < 1 ? 0.42 : 0.5)))
 }
 
 // One flashcard and one quiz question in English, each with its quote
@@ -54,7 +55,7 @@ type RawResult = { title: string; cards?: RawCard[]; questions?: RawQuestion[]; 
 
 // `claims` may only hold numbers from the document. Those in `excused` are made up on purpose (a wrong option, a situation to judge),
 // and the claims may mention them.
-type Candidate = { entry: Flashcard | QuizQuestion; question: string; answer: string; claims: string; excused: string }
+type Candidate = { entry: Flashcard | QuizQuestion; question: string; answer: string; claims: string; excused: string; givesAway?: boolean }
 
 export const topicsOf = (results: object[]): string[] => tidyTopics(results.flatMap((r) => rawEntries(r as RawResult)).map((e) => ({ topic: e.topic }))).topics
 
@@ -67,7 +68,8 @@ export function joinEntries(mode: CardMode, partResults: object[], documentText:
 
   // Every part starts with what matters most, so taking turns puts the most important of the whole document first
   const written = parts.flatMap((entries) => entries.map((candidate, i) => ({ candidate, place: (i + 0.5) / entries.length }))).sort((a, b) => a.place - b.place)
-  const usable = written.flatMap(({ candidate }) => candidate ?? [])
+  const complete = written.flatMap(({ candidate }) => candidate ?? [])
+  const usable = complete.filter((candidate) => !candidate.givesAway)
   const isFound = createQuoteFinder(documentText)
   const isLine = createLineFinder(documentText)
   const known = knownNumbers(documentText)
@@ -83,7 +85,8 @@ export function joinEntries(mode: CardMode, partResults: object[], documentText:
   const notes: string[] = []
   const leftOut = (n: number, whyOne: string, whyMany: string) => n && notes.push(`${n} ${one}${n === 1 ? ' was' : 's were'} left out, because ${n === 1 ? whyOne : whyMany}.`)
   leftOut(usable.length - proven.length, "its quote or a number in it isn't in the document", "their quotes or numbers in them aren't in the document")
-  leftOut(written.length - usable.length, 'it was incomplete', 'they were incomplete')
+  leftOut(written.length - complete.length, 'it was incomplete', 'they were incomplete')
+  leftOut(complete.length - usable.length, 'it gave away its own answer', 'they gave away their own answers')
 
   const { entries } = tidyTopics(withoutRepeats(proven).slice(0, max).map((c) => c.entry))
   const title = results.map((r) => r.title.trim()).find(Boolean) ?? ''
@@ -95,7 +98,7 @@ const rawEntries = (result: RawResult): (RawCard | RawQuestion)[] => result.card
 function flashcard(raw: RawCard): Candidate | null {
   const [front, back] = [raw.front.trim(), raw.back.trim()]
   if (!front || !back || sameText(front) === sameText(back)) return null
-  return { entry: { front, back, topic: raw.topic, quote: raw.quote.trim() }, question: front, answer: back, claims: `${front}\n${back}`, excused: '' }
+  return { entry: { front, back, topic: raw.topic, quote: raw.quote.trim() }, question: front, answer: back, claims: `${front}\n${back}`, excused: '', givesAway: givesAway(front, back) }
 }
 
 function quizQuestion(raw: RawQuestion, labels: string[]): Candidate | null {
@@ -121,7 +124,17 @@ function quizQuestion(raw: RawQuestion, labels: string[]): Candidate | null {
     answer: correct,
     claims: `${correct}\n${explanation}`,
     excused: [question, ...wrong].join('\n'),
+    givesAway: givesAway(question, correct) && !wrong.some((option) => givesAway(question, option)),
   }
+}
+
+// "Which arsenic test did James Marsh publish?" - "The Marsh test". Short words say little, and one word alone may just be the subject.
+// An answer that stands in the question as it is was offered there: "Is red or dark blue noticed first?"
+function givesAway(question: string, answer: string): boolean {
+  const words = (text: string) => (normalizeText(text).match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => word.length > 3 || /\d/.test(word))
+  const asked = new Set(words(question))
+  const said = words(answer)
+  return said.length > 1 && said.every((word) => asked.has(word)) && !normalizeText(question).includes(normalizeText(answer))
 }
 
 // Signs matter ("5%" and "-5%" are different answers), so only spacing and case are ignored
