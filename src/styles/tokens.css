@@ -22,6 +22,16 @@
 
   --marker: #f4c553;
   --marker-wash: rgba(244, 197, 83, 0.24);
+  /* One highlighter per kind of result, used for its name, its marks and its page. Amber stays the source's own. */
+  --ink-summary: #6cc4ff;
+  --ink-flashcards: #ff8f78;
+  --ink-quiz: #63dfae;
+  --ink-academic: #b39cff;
+  --ink-knowledge: #ff9ad0;
+  --ink-analytics: #cfe46a;
+  --ink-text: #e4def5;
+  --ink-training: #7a70ff;
+
   --good: #7fd1a0;
   --bad: #ff8f8f;
   --bad-wash: rgba(255, 143, 143, 0.12);
@@ -46,6 +56,11 @@
   --r-control: 7px;
   --r-panel: 12px;
 
+  /* Motion: only transform and opacity ever move. --quick answers a click, --move brings something in, --spring lands it. */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring: linear(0, 0.36 12%, 0.82 26%, 1.04 38%, 1.06 46%, 1.01 62%, 0.995 76%, 1);
   --quick: 140ms cubic-bezier(0.2, 0, 0, 1);
+  --move: 320ms var(--ease-out);
+  --spring: 520ms var(--ease-spring);
   --shadow-float: 0 18px 50px rgba(6, 4, 14, 0.6);
 }

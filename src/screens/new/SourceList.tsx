@@ -6,12 +6,11 @@ import { countLabel, sourceHint, sourceKey } from './sources'
 
 type Props = {
   sources: SourceRef[]
-  locked: boolean
   onRemove: (source: SourceRef) => void
   onRemoveAll: () => void
 }
 
-export function SourceList({ sources, locked, onRemove, onRemoveAll }: Props) {
+export function SourceList({ sources, onRemove, onRemoveAll }: Props) {
   const list = useRef<HTMLUListElement>(null)
   const removedAt = useRef<number | null>(null)
 
@@ -28,7 +27,7 @@ export function SourceList({ sources, locked, onRemove, onRemoveAll }: Props) {
       <div className="new-list-head">
         <h1 className="page-title">{countLabel(sources)}</h1>
         {sources.length > 1 && (
-          <Button variant="quiet" small disabled={locked} onClick={onRemoveAll}>
+          <Button variant="quiet" small onClick={onRemoveAll}>
             Remove all
           </Button>
         )}
@@ -41,7 +40,6 @@ export function SourceList({ sources, locked, onRemove, onRemoveAll }: Props) {
             <span className="new-item-hint">{sourceHint(s)}</span>
             <IconButton
               label={`Remove ${s.name}`}
-              disabled={locked}
               onClick={() => {
                 removedAt.current = i
                 onRemove(s)

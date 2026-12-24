@@ -26,7 +26,7 @@ export default function RunScreen({ id }: { id: string }) {
   if (error) {
     return (
       <div className="page">
-        <EmptyState title="This run can't be opened" action={<Button onClick={() => go({ screen: 'library' })}>Back to the library</Button>}>
+        <EmptyState title="This result can't be opened" action={<Button onClick={() => go({ screen: 'library' })}>Back to the library</Button>}>
           {error}
         </EmptyState>
       </div>

@@ -3,6 +3,7 @@ import path from 'path'
 import fs from 'fs'
 import { combineRuns, importDataset } from './combine'
 import { applyPairEdits } from './datasetEdits'
+import { prepareDownload, type FileToSave } from './download'
 import { estimateCost } from './estimate'
 import { zipFor } from './exportFiles'
 import { listSupportedFiles } from './extract'
@@ -34,6 +35,8 @@ const spending = createSpending(path.join(app.getPath('userData'), 'spending.jso
 let win: BrowserWindow | null = null
 let jobRunning = false
 let stopRequested = false
+// The window only ever gets to see this path, never to choose one
+let lastSaved: string | null = null
 
 // --- What the window can ask for ---------------------------------------------------
 
@@ -62,7 +65,7 @@ const handlers: Omit<CipherApi, 'getFilePath' | 'onProgress'> = {
       shouldStop: () => stopRequested,
     }
     try {
-      const output = await runSources({ apiKey: getApiKey(), model: CLAUDE_MODEL, sources, mode, options }, hooks).catch(async (err) => {
+      const output = await runSources({ apiKey: process.env.CLAUDE_API_KEY, model: CLAUDE_MODEL, sources, mode, options }, hooks).catch(async (err) => {
         // Failed and stopped jobs are charged too
         if (err instanceof RunError) await spending.add(err.costUsd)
         throw err
@@ -83,8 +86,15 @@ const handlers: Omit<CipherApi, 'getFilePath' | 'onProgress'> = {
   deleteRun: library.delete,
   restoreRun: library.restore,
   async exportRun(id) {
-    const filePath = await saveZip(await library.get(id))
-    return filePath ? { success: true, filePath } : { success: false }
+    return saved(await saveFile(await zipToSave(await library.get(id))))
+  },
+  async downloadRun(id, format, item) {
+    return saved(await saveFile(prepareDownload(await library.get(id), format, item, csvSeparator())))
+  },
+  async showLastDownload() {
+    if (!lastSaved) return
+    if (!fs.existsSync(lastSaved)) throw new Error("The file isn't there any more. It may have been moved or deleted.")
+    shell.showItemInFolder(lastSaved)
   },
 
   async updatePairs(id, edits) {
@@ -152,12 +162,6 @@ async function expandPaths(paths: string[]): Promise<ExpandedPaths> {
   return { files, unsupported, truncated }
 }
 
-function getApiKey(): string {
-  const apiKey = process.env.CLAUDE_API_KEY
-  if (!apiKey) throw new Error('Claude API key not set. Add CLAUDE_API_KEY to the .env file and restart Cipher.')
-  return apiKey
-}
-
 function asDataset(run: Run): DatasetRun {
   if (run.kind === 'ai-data' || run.kind === 'combined') return run
   throw new Error(`"${run.title}" isn't a dataset.`)
@@ -185,24 +189,35 @@ async function saveFinished(run: NewRun): Promise<RunSummary> {
       })
       if (choice === 2) throw new Error(`The result was discarded. ${reason}`)
       if (choice === 1) {
-        const filePath = await saveZip(run).catch(() => null)
+        const filePath = await saveFile(await zipToSave(run)).catch(() => null)
         if (filePath) throw new Error(`The result isn't in the library, but it was saved as a ZIP: ${filePath}`)
       }
     }
   }
 }
 
-// Asks where to save and writes the ZIP; null when the person cancels
-async function saveZip(run: NewRun): Promise<string | null> {
+async function zipToSave(run: NewRun): Promise<FileToSave> {
   const { fileName, content } = await zipFor(run)
-  const options = { defaultPath: fileName, filters: [{ name: 'ZIP Files', extensions: ['zip'] }] }
+  return { fileName, filter: { name: 'ZIP Files', extensions: ['zip'] }, make: async () => content }
+}
+
+// Asks where to save, then makes and writes the file; null when the person cancels
+async function saveFile({ fileName, filter, make }: FileToSave): Promise<string | null> {
+  const options = { defaultPath: fileName, filters: [filter] }
   const { canceled, filePath } = await (win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options))
   if (canceled || !filePath) return null
+  const content = await make()
   await fs.promises.writeFile(filePath, content).catch((err) => {
-    throw new Error(`The ZIP couldn't be saved: ${describeFileError(err)}`)
+    throw new Error(`The file couldn't be saved: ${describeFileError(err)}`)
   })
+  lastSaved = filePath
   return filePath
 }
+
+const saved = (filePath: string | null) => (filePath ? { success: true, filePath } : { success: false })
+
+// Excel splits a CSV at the list separator of the computer's region: a semicolon wherever the comma is the decimal sign
+const csvSeparator = () => (new Intl.NumberFormat(app.getSystemLocale()).format(1.5).includes(',') ? ';' : ',')
 
 async function ask(options: MessageBoxOptions): Promise<number> {
   const { response } = await (win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options))

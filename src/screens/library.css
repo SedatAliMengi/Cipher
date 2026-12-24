@@ -15,13 +15,61 @@
 }
 
 .lib-tools {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
   gap: var(--s3);
 }
 
-.lib-tools .search {
-  flex: 1 1 240px;
+.lib-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--s1);
+  margin-left: -10px;
+}
+
+.lib-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--r-control);
+  background: none;
+  color: var(--text-2);
+  font-size: var(--t-small);
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.lib-chip:hover {
+  background: var(--raised);
+  color: var(--text);
+}
+
+.lib-chip-count {
+  color: var(--text-3);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The chosen kind is marked with its own highlighter, "All" with a plain one */
+.lib-chip {
+  --ink: var(--text-2);
+}
+
+.lib-chip .inked::before {
+  opacity: 0;
+  transform: scaleX(0);
+}
+
+.lib-chip[aria-pressed='true'] .inked {
+  color: var(--ground);
+}
+
+.lib-chip[aria-pressed='true'] .inked::before {
+  opacity: 1;
+  transform: none;
+  transition: transform 240ms var(--ease-out);
 }
 
 .lib-count {
@@ -30,11 +78,11 @@
   font-size: var(--t-small);
 }
 
-.lib-group {
-  margin-top: var(--s5);
-}
-
+/* These heights are also in LibraryScreen, which works out from them which rows to draw */
 .lib-group h2 {
+  display: flex;
+  align-items: flex-end;
+  height: 56px;
   padding-bottom: var(--s2);
   border-bottom: 1px solid var(--line-strong);
   color: var(--text-2);
@@ -44,18 +92,24 @@
 .lib-row {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 148px 104px auto;
+  grid-template-columns: 28px minmax(0, 1fr) 150px 116px auto;
   align-items: center;
   column-gap: var(--s4);
-  padding: 10px var(--s2) 10px var(--s3);
+  height: 64px;
+  padding: 0 var(--s2) 0 var(--s3);
   border-bottom: 1px solid var(--line);
-  /* Rows off screen aren't laid out, which keeps a thousand of them smooth */
-  content-visibility: auto;
-  contain-intrinsic-height: auto 63px;
 }
 
 .lib-row:hover {
   background: var(--raised);
+}
+
+.lib-row > .glyph {
+  transition: transform var(--quick);
+}
+
+.lib-row:hover > .glyph {
+  transform: scale(1.12);
 }
 
 .lib-row:has(.lib-open:focus-visible) {
@@ -111,6 +165,10 @@
   text-align: right;
 }
 
+.lib-name {
+  font-weight: 550;
+}
+
 .lib-detail {
   color: var(--text-3);
 }
@@ -137,11 +195,17 @@
 /* Narrow window: what it is moves under the title */
 @container (max-width: 700px) {
   .lib-row {
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: 28px minmax(0, 1fr) auto auto;
+    align-content: center;
+    height: 84px;
+  }
+
+  .lib-row > .glyph {
+    grid-row: 1 / span 2;
   }
 
   .lib-open {
-    grid-column: 1;
+    grid-column: 2;
     grid-row: 1;
   }
 
@@ -149,22 +213,18 @@
     display: flex;
     flex-wrap: wrap;
     column-gap: var(--s3);
-    grid-column: 1;
+    grid-column: 2;
     grid-row: 2;
   }
 
   .lib-when {
-    grid-column: 2;
-    grid-row: 1 / span 2;
-  }
-
-  .lib-actions {
     grid-column: 3;
     grid-row: 1 / span 2;
   }
 
-  .lib-row {
-    contain-intrinsic-height: auto 83px;
+  .lib-actions {
+    grid-column: 4;
+    grid-row: 1 / span 2;
   }
 }
 

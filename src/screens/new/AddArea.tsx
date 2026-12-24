@@ -36,18 +36,18 @@ export function AddArea({ large, onChoose, onLink }: Props) {
       <div className="new-add-buttons">
         <Button variant={large ? 'primary' : undefined} onClick={() => onChoose('files')}>
           <FileIcon size={16} />
-          Choose files
+          {large ? 'Choose files' : 'Add files'}
         </Button>
         <Button onClick={() => onChoose('folder')}>
           <FolderIcon size={16} />
-          Choose folder
+          {large ? 'Choose folder' : 'Add folder'}
         </Button>
       </div>
       <form className="new-link" onSubmit={submit}>
         <input
           className="input"
           value={link}
-          placeholder={large ? 'Or paste a web page link' : 'Paste a web page link'}
+          placeholder={large ? 'Or paste a link' : 'Paste a web page link'}
           aria-label="Web page link"
           aria-invalid={invalid}
           aria-describedby={invalid ? 'new-link-error' : undefined}

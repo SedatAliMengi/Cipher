@@ -1,4 +1,5 @@
 import { paragraphs, type Block, type Doc } from './doc'
+import { optionLetter } from './quiz'
 
 const bullets = (items: string[]) => items.map((item) => `- ${item.replace(/\n+/g, ' ')}`).join('\n')
 const cell = (value: string) => value.replace(/\|/g, '\\|').replace(/\n+/g, ' ')
@@ -18,6 +19,10 @@ function blockText(block: Block): string {
       return bullets(block.rows.map(([label, value]) => `**${label}**: ${value}`))
     case 'metrics':
       return ['| Metric | Value | Change | Context |', '|---|---|---|---|', ...block.rows.map((m) => `| ${cell(m.metric)} | ${cell(m.value)} | ${cell(m.change)} | ${cell(m.context)} |`)].join('\n')
+    case 'quiz':
+      return block.items.map((q, i) => `${i + 1}. ${q.question}\n${q.options.map((o, n) => `   - ${optionLetter(n)}. ${o}`).join('\n')}`).join('\n\n')
+    case 'answers':
+      return block.items.map((q, i) => `${i + 1}. **${optionLetter(q.answer)}. ${q.options[q.answer]}**${q.explanation ? ` ${q.explanation}` : ''}`).join('\n')
     case 'datasets':
       return block.sets.map((s) => `### ${s.label}\n\n${bullets(s.values)}`).join('\n\n')
   }

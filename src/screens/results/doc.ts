@@ -1,4 +1,4 @@
-import type { Definition } from '../../../electron/types'
+import type { Definition, QuizQuestion } from '../../../electron/types'
 
 // Every mode describes its result as sections of blocks, so the page and "Copy text" can't drift apart
 export type Metric = { metric: string; value: string; change: string; context: string }
@@ -7,7 +7,8 @@ export type Fact = { text: string; quote: string }
 export type Dataset = { label: string; values: string[] }
 
 export type Block =
-  | { type: 'prose'; text: string; large?: boolean }
+  // `aside` steps out of the text, like a comparison with something familiar
+  | { type: 'prose'; text: string; large?: boolean; aside?: boolean }
   | { type: 'list'; items: string[]; style?: 'ruled' | 'questions' | 'columns' }
   | { type: 'facts'; items: Fact[] }
   | { type: 'glossary'; items: Definition[] }
@@ -15,6 +16,9 @@ export type Block =
   | { type: 'references'; items: string[] }
   | { type: 'metrics'; rows: Metric[] }
   | { type: 'datasets'; sets: Dataset[] }
+  // Questions only; the answers come in an 'answers' block after them
+  | { type: 'quiz'; items: QuizQuestion[] }
+  | { type: 'answers'; items: QuizQuestion[] }
 
 export type Doc = {
   title: string

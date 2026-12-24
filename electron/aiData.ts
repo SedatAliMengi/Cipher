@@ -41,11 +41,16 @@ export type AiDataStats = {
   pairs: number
   rows: { training: number; preferences: number; conversations: number }
   // numbers: answers with a number the passage doesn't contain (not counted before December 2026)
-  dropped: { unverified: number; review: number; duplicates: number; numbers?: number }
+  // wording: answers that talk about "the passage", which the reader of a dataset never sees
+  dropped: { unverified: number; review: number; duplicates: number; numbers?: number; wording?: number }
   approx_source_tokens: number
   approx_dataset_tokens: number
   skipped_chunks: number[]
   unreviewed_chunks: number
+  // Why the double-check failed, once per reason
+  review_errors?: string[]
+  // Chunks that are only a list of references, which Claude isn't asked about
+  reference_chunks?: number[]
   // Pairs deleted or reworded in the editor; left out again when datasets are combined
   removed_pairs?: RemovedPair[]
 }
@@ -178,8 +183,10 @@ type ChunkOutcome = {
   conversation: Message[] | null
   unverified: number
   wrongNumbers: number
+  wording: number
   failedReview: number
-  reviewFailed: boolean
+  // Why these pairs couldn't be double-checked
+  reviewError?: string
 }
 type Passage = { text: string; before: string; kind: DataKind }
 
@@ -190,6 +197,10 @@ export async function generateAiData({ client, model, source, text, options }: A
   const chosen = options.content ?? 'auto'
   const { overview, kind } = await getOverview(client, model, source, text, chosen === 'auto')
   const passages = texts.map((t, i): Passage => ({ text: t, before: i ? ending(texts[i - 1]) : '', kind: chosen === 'auto' ? (obviousKind(t) ?? kind) : chosen }))
+
+  // Reference lists teach nothing. A document that is nothing else is still read, because it may be about them.
+  const references = passages.flatMap((p, i) => (!obviousKind(p.text) && isReferenceList(p.text) ? [i] : []))
+  if (references.length === texts.length) references.length = 0
 
   const outcomes: ChunkOutcome[] = []
   let firstError: unknown
@@ -206,7 +217,7 @@ export async function generateAiData({ client, model, source, text, options }: A
       }
       const index = next++
       try {
-        outcomes[index] = await processChunk(client, model, passages[index], overview, options)
+        outcomes[index] = references.includes(index) ? NOTHING : await processChunk(client, model, passages[index], overview, options)
       } catch (err) {
         if (err instanceof StoppedError) {
           stoppedByUser = true
@@ -216,7 +227,7 @@ export async function generateAiData({ client, model, source, text, options }: A
         // Request-level errors (bad key, no credit) would fail every remaining chunk the same way
         if (isRequestLevelError(err)) failedHard = true
       }
-      hooks.onProgress(`Generating training data… ${++done} of ${texts.length} chunks done`, done, texts.length)
+      hooks.onProgress(`Writing questions and answers… ${++done} of ${texts.length} parts done`, done, texts.length)
     }
   }
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, texts.length) }, worker))
@@ -226,7 +237,7 @@ export async function generateAiData({ client, model, source, text, options }: A
     return { source, chunk: i + 1, context, text: t, search_text: context ? `${context}\n\n${t}` : t, approx_tokens: approxTokens(t) }
   })
 
-  const dropped = { unverified: 0, review: 0, duplicates: 0, numbers: 0 }
+  const dropped = { unverified: 0, review: 0, duplicates: 0, numbers: 0, wording: 0 }
   const seen = new Set<string>()
   const pairs: Pair[] = []
   const conversations: Conversation[] = []
@@ -234,6 +245,7 @@ export async function generateAiData({ client, model, source, text, options }: A
     dropped.unverified += outcome.unverified
     dropped.review += outcome.failedReview
     dropped.numbers += outcome.wrongNumbers
+    dropped.wording += outcome.wording
     outcome.pairs.forEach((p, n) => {
       // The same question with two different answers would teach a model to guess, so the first one counts
       const key = normalizeText(p.instruction)
@@ -254,7 +266,8 @@ export async function generateAiData({ client, model, source, text, options }: A
   }
 
   const skipped = texts.map((_, i) => i + 1).filter((n) => !outcomes[n - 1])
-  const unreviewed = outcomes.filter((o) => o.reviewFailed).length
+  const reviewErrors = outcomes.flatMap((o) => o.reviewError ?? [])
+  const unreviewed = reviewErrors.length
   const stats: AiDataStats = {
     source,
     title: overview.title,
@@ -270,14 +283,19 @@ export async function generateAiData({ client, model, source, text, options }: A
     approx_dataset_tokens: datasetTokens(pairs),
     skipped_chunks: skipped,
     unreviewed_chunks: unreviewed,
+    ...(unreviewed && { review_errors: [...new Set(reviewErrors)] }),
+    ...(references.length && { reference_chunks: references.map((i) => i + 1) }),
   }
 
   const warnings: string[] = []
-  if (stoppedByUser) warnings.push(`Stopped early: ${texts.length - skipped.length} of ${texts.length} chunks were processed.`)
+  if (stoppedByUser) warnings.push(`Stopped early: ${texts.length - skipped.length} of ${texts.length} parts of the document were read.`)
   else if (skipped.length) {
-    warnings.push(`${skipped.length} of ${texts.length} chunks couldn't be processed, so their training data is missing. ${describeClaudeError(firstError)}`)
+    warnings.push(`${skipped.length} of ${texts.length} parts of the document couldn't be read, so their questions are missing. ${describeClaudeError(firstError)}`)
   }
-  if (unreviewed) warnings.push(`${unreviewed} chunk${unreviewed === 1 ? '' : 's'} couldn't be double-checked, so their pairs only passed the quote check.`)
+  if (unreviewed) {
+    const where = outcomes.flatMap((o, i) => (o.reviewError ? [i + 1] : []))
+    warnings.push(`${where.length > 1 ? `Parts ${where.slice(0, -1).join(', ')} and ${where[where.length - 1]}` : `Part ${where[0]}`} couldn't be double-checked, so read those answers yourself. ${[...new Set(reviewErrors)].join(' ')}`)
+  }
 
   return { overview, chunks, pairs, conversations, stats, ...(warnings.length ? { warning: warnings.join(' ') } : {}) }
 }
@@ -331,15 +349,25 @@ async function processChunk(client: ClaudeClient, model: string, { text: passage
   const quoted = candidates.filter((p) => quoteFound(p.quote, passage))
   const numbers = knownNumbers(passage)
   // A question may bring its own numbers ("my order is 45 days old"), so an answer may repeat those
-  const verified = quoted.filter((p) => !unknownNumbers(p.output, new Set([...numbers, ...knownNumbers(p.instruction)])).length)
-  let conversation = validConversation(reply.conversation, numbers)
+  const rightNumbers = quoted.filter((p) => !unknownNumbers(p.output, new Set([...numbers, ...knownNumbers(p.instruction)])).length)
+  // Unless the document itself talks about a passage, such as a secret one
+  const pointsAtPassage = (words: string) => MENTIONS_PASSAGE.test(words) && !MENTIONS_PASSAGE.test(passage)
+  const verified = rightNumbers
+    .filter((p) => !pointsAtPassage(`${p.instruction}\n${p.output}`))
+    .map((p) => ({ ...p, variants: p.variants.filter((v) => !pointsAtPassage(v)), rejected: pointsAtPassage(p.rejected) ? '' : p.rejected }))
+  // A passage without one good pair has nothing to talk about, and its conversation wouldn't get double-checked either
+  let conversation = verified.length ? validConversation(reply.conversation, numbers, pointsAtPassage) : null
 
   let kept = verified
-  let reviewFailed = false
+  let reviewError: string | undefined
   if (options.review && verified.length > 0) {
     try {
       const request = reviewPrompt(passage, kind, verified, conversation, options.extras)
-      const review = (await askForJson(client, model, request, reviewSchema(options.extras, !!conversation))) as ReviewReply
+      const ask = () => askForJson(client, model, request, reviewSchema(options.extras, !!conversation)) as Promise<ReviewReply>
+      const review = await ask().catch((err) => {
+        if (isRequestLevelError(err) || err instanceof StoppedError) throw err
+        return ask()
+      })
       const reviews = new Map((review.reviews ?? []).map((r) => [r.index, r]))
       kept = verified.flatMap((p, i) => {
         const verdict = reviews.get(i)
@@ -352,7 +380,7 @@ async function processChunk(client: ClaudeClient, model: string, { text: passage
     } catch (err) {
       // These pairs are already paid for and passed the free checks, so keep them unless every request would fail
       if (isRequestLevelError(err)) throw err
-      reviewFailed = true
+      reviewError = describeClaudeError(err)
     }
   }
 
@@ -361,10 +389,22 @@ async function processChunk(client: ClaudeClient, model: string, { text: passage
     pairs: kept,
     conversation,
     unverified: candidates.length - quoted.length,
-    wrongNumbers: quoted.length - verified.length,
+    wrongNumbers: quoted.length - rightNumbers.length,
+    wording: rightNumbers.length - verified.length,
     failedReview: verified.length - kept.length,
-    reviewFailed,
+    reviewError,
   }
+}
+
+const NOTHING: ChunkOutcome = { context: '', pairs: [], conversation: null, unverified: 0, wrongNumbers: 0, wording: 0, failedReview: 0 }
+
+// What sources are made of. Citations inside a sentence, like "Smith et al. (2012)", don't count.
+const REFERENCE_MARKS = /\bdoi\b|\b(?:PMID|PMC|ISBN|ISSN|S2CID|OCLC|arXiv)\b|\bRetrieved\b|\bpp\. ?\d|\b\d+ ?\(\d+\) ?[:,] ?\d|\((?:19|20)\d\d[a-z]?(?:-\d\d-\d\d)?\)\./gi
+
+// Full of sources from its first quarter to its last, so an article that ends in a few references isn't one
+export function isReferenceList(passage: string): boolean {
+  const quarter = Math.ceil(passage.length / 4)
+  return passage.length > 400 && [0, 1, 2, 3].every((i) => (passage.slice(i * quarter, (i + 1) * quarter).match(REFERENCE_MARKS) ?? []).length >= Math.max(2, quarter / 150))
 }
 
 // A pair the reviewer skipped is kept: it has already passed the free checks
@@ -403,16 +443,16 @@ function withoutReference(text: string): string {
 }
 
 // "The passage doesn't say" means nothing to someone who only sees the conversation
-const MENTIONS_PASSAGE = /\b(?:the|this) (?:passage|excerpt)\b(?! of time)|\b(?:the|this) text (?:says|states|mentions|does|describes|only)|\b(?:bu )?(?:pasaj|metin)(?:da|de|a göre|e göre)\b/i
+const MENTIONS_PASSAGE = /\b(?:the|this) (?:passage|excerpt)\b(?! of time)|\b(?:the|this) text (?:says|states|mentions|does|describes|suggests|implies|only)|\b(?:the|this) (?:article|document) (?:says|states|mentions|suggests|implies)|\b(?:bu )?(?:pasaj|metin)(?:da|de|a göre|e göre)\b/i
 
 // Training needs a conversation that starts with the user, alternates, and ends with an answer, with no numbers made up on the way
-function validConversation(messages: Message[] | undefined, known: Set<string>): Message[] | null {
+function validConversation(messages: Message[] | undefined, known: Set<string>, pointsAtPassage: (words: string) => boolean): Message[] | null {
   const turns = (messages ?? []).map((m) => ({ role: m.role, content: m.content.trim() })).filter((m) => m.content).slice(0, MAX_CONVERSATION)
   while (turns.length && turns[turns.length - 1].role !== 'assistant') turns.pop()
   const alternates = turns.every((m, i) => m.role === (i % 2 === 0 ? 'user' : 'assistant'))
   const said = (role: string) => turns.filter((m) => m.role === role).map((m) => m.content).join('\n')
   const answers = said('assistant')
-  const sound = !MENTIONS_PASSAGE.test(answers) && !unknownNumbers(answers, new Set([...known, ...knownNumbers(said('user'))])).length
+  const sound = !pointsAtPassage(answers) && !unknownNumbers(answers, new Set([...known, ...knownNumbers(said('user'))])).length
   return turns.length >= 2 && alternates && sound ? turns : null
 }
 

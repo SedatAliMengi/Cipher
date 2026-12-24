@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { FileNote, RunSummary } from '../../electron/types'
 import { CloseIcon, DownloadIcon, EditIcon, FolderIcon, MergeIcon, TrashIcon } from '../components/icons'
 import { Button, Dialog, EmptyState, IconButton, Notice, useToast } from '../components/ui'
-import { errorMessage, formatDate, isDatasetKind, plural } from '../lib/format'
+import { errorMessage, formatDate, isDatasetKind, plural, TRAINING_DATA } from '../lib/format'
 import { useJob } from '../state/job'
 import { useNav } from '../state/nav'
 import { useRuns } from '../state/runs'
@@ -70,7 +70,7 @@ export default function DatasetsScreen() {
       <header className="page-head">
         <div>
           <h1 className="page-title">Datasets</h1>
-          <p className="page-lead">{dragging ? 'Drop ZIPs exported from Cipher to import them.' : 'Question and answer pairs, each with the quote it came from.'}</p>
+          <p className="page-lead">{dragging ? 'Drop ZIPs exported from Cipher to import them.' : 'Questions and answers made from your documents.'}</p>
         </div>
         {datasets.length > 0 && <div className="page-actions">{importButton}</div>}
       </header>
@@ -108,21 +108,24 @@ export default function DatasetsScreen() {
           title="No datasets yet"
           action={
             <div className="page-actions">
-              <Button
-                variant="primary"
-                onClick={() => {
-                  // A running job keeps showing the mode it was started with
-                  if (!running) setMode('ai-data')
-                  go({ screen: 'new' })
-                }}
-              >
-                Create training data
-              </Button>
+              {TRAINING_DATA && (
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    // A running job keeps showing the mode it was started with
+                    if (!running) setMode('ai-data')
+                    go({ screen: 'new' })
+                  }}
+                >
+                  Create training data
+                </Button>
+              )}
               {importButton}
             </div>
           }
         >
-          Give Cipher a document and it writes question and answer pairs from it. You can also import a dataset you exported before, or drop the ZIP here.
+          {TRAINING_DATA && 'Give Cipher a document and it writes question and answer pairs from it. '}
+          Import a dataset you exported before, or drop its ZIP here.
         </EmptyState>
       )}
 
@@ -132,7 +135,7 @@ export default function DatasetsScreen() {
             <p role="status">
               {chosen.length === 0 && 'Select two or more to combine them. Duplicates are removed and about 10% is set aside for validation.'}
               {chosen.length === 1 && 'Select at least one more to combine.'}
-              {chosen.length > 1 && `${chosen.length} selected, ${plural(chosen.reduce((sum, run) => sum + (run.pairs ?? 0), 0), 'pair')} before duplicates are removed.`}
+              {chosen.length > 1 && `${chosen.length} selected, ${plural(chosen.reduce((sum, run) => sum + (run.pairs ?? 0), 0), 'question')} before duplicates are removed.`}
             </p>
             {chosen.length > 0 && (
               <Button small variant="quiet" onClick={() => setPicked(new Set())}>
@@ -190,7 +193,7 @@ function DatasetRow({ run, picked, onPick, onRename }: { run: RunSummary; picked
           {originLine(run)}
         </span>
       </button>
-      <span className="ds-set-pairs">{plural(run.pairs ?? 0, 'pair')}</span>
+      <span className="ds-set-pairs">{plural(run.pairs ?? 0, 'question')}</span>
       <span className="ds-set-date">{formatDate(run.createdAt)}</span>
       <div className="ds-set-actions">
         <IconButton label={`Export ${run.title} as ZIP`} onClick={() => exportZip(run.id)}>

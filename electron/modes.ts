@@ -1,9 +1,10 @@
 import { chunkText } from './aiData'
-import { askForJson, isOutage, readPieces, WholeDocumentError, type ClaudeClient, type JsonSchema } from './claude'
+import { cardParts, charsPerToken, entryCount, entryRequest, isCardMode, joinEntries, topicsOf } from './cards'
+import { askForJson, describeEnd, isOutage, readPieces, WholeDocumentError, type ClaudeClient, type JsonSchema } from './claude'
 import { createQuoteFinder, knownNumbers, unknownNumbers } from './evidence'
 import { normalizeText } from './formats'
 import type { Hooks } from './jobs'
-import type { DocumentData, DocumentMode } from './types'
+import type { DocumentData, DocumentMode, ProcessOptions } from './types'
 
 // Longer documents are read in parts of about this many characters. That is 25,000 tokens of English and 40,000 of Turkish,
 // well inside what every Claude model can read, and small enough for a part's result to fit in one reply.
@@ -14,7 +15,10 @@ const MERGE_CHARS = 250_000
 const MIN_SPLIT_CHARS = 15_000
 
 // Fields with something to add from every part, when the parts are put together without Claude
-const JOINED_TEXTS = ['summary', 'methodology', 'sample_and_data', 'findings', 'implications', 'limitations', 'future_research']
+const JOINED_TEXTS = ['summary', 'overview', 'methodology', 'sample_and_data', 'findings', 'implications', 'limitations', 'future_research']
+
+// Clean text is made without a prompt, in cleanText.ts
+export type PromptMode = Exclude<DocumentMode, 'plain-text'>
 
 type ModeSpec = {
   prompt: string
@@ -46,7 +50,16 @@ const object = (properties: Record<string, JsonSchema>): JsonSchema => ({
   additionalProperties: false,
 })
 
-const MODES: Record<DocumentMode, ModeSpec> = {
+// What the instructions for flashcards and quizzes have in common
+const FOR_WHOM = 'for people who have to know what it says: someone at work with a contract, report, policy or manual, or a student before an exam'
+const ENTRY_RULES = `- Ask about what someone needs to know or act on: terms, rules, amounts, deadlines, duties, exceptions, causes, steps, results. Leave out trivia, advertising, boilerplate, contact details, how the document is laid out, and everything in a bibliography or reference list.
+- Every one must be clear to someone who can't see the document: name the subject (which contract, company, device, law or study) instead of "it" or "this". Never write "according to the document", "in the passage" or anything like it.
+- Cover the whole document, not only its beginning, with the most important first. Never ask the same thing twice.
+- Copy numbers, dates and units exactly as the document writes them, and keep numbers written as words that way ("thirty days", not "30 days"). Never calculate, round or convert.
+- Copy each quote character for character: one sentence or table row, not shortened and not put together from several places.`
+const TOPIC = text('The part of the subject it belongs to, in one to three words. Use few topics, about one for every five to ten entries, and write the same topic the same way every time.')
+
+const MODES: Record<PromptMode, ModeSpec> = {
   'knowledge-base': {
     prompt: `You are building an entry for a knowledge base that people and AI systems will search. Someone who only finds one entry of it must still understand that entry.
 
@@ -103,41 +116,54 @@ Simple never means wrong: keep every number, name and condition correct, and lea
   },
 
   'academic-research': {
-    prompt: `You are an expert academic research analyst. Extract structured data from an academic paper, so that a researcher can decide whether to read it and can cite it correctly.
+    prompt: `You are a university lecturer. Explain what a document says at university level, so that a student of the field understands the subject in depth and can write about it.
 
-- Report what this study did and found. Keep it apart from what the authors say about other studies.
-- Keep the authors' level of certainty: "was associated with" is not "caused".
-- When the paper doesn't say something, leave the field empty instead of guessing.`,
+- Explain and connect: how the ideas work, what they rest on and how they relate. A row of facts is not an explanation.
+- Write about the subject, not about the document: "Goldstein claimed", not "the article says that Goldstein claimed".
+- Write in a formal, precise style. Use the technical terms of the field, and say what each means the first time.
+- Say whose claim it is: name the researchers or works the document names. Keep apart what is well supported, what is disputed and what is one person's view.
+- Keep the document's level of certainty: "was associated with" is not "caused". Never judge a source or a claim yourself: call it weak, disputed or unproven only where the document does.
+- Decide first whether the document itself reports a study (research_type). If it doesn't, like an encyclopedia article, a textbook or a news article, leave hypothesis, methodology, sample_and_data, findings, limitations and future_research empty. Studies it only tells about belong in explanation and key_results.
+- If it does, report what this study did and found, and keep it apart from what the authors say about other studies.
+- When the document doesn't say something, leave the field empty instead of guessing.`,
     fields: {
-      title: text("The paper's full title"),
-      authors: list("The paper's own authors, as printed. Not authors it cites."),
-      year: text('Year of publication, if the paper gives it'),
-      hypothesis: text('The specific claim or question the researchers were trying to prove or answer'),
-      research_type: { type: 'string', enum: ['qualitative', 'quantitative', 'mixed methods', 'literature review', 'theoretical'] },
-      methodology: text('The specific method used, e.g. randomized controlled trial, survey, case study, meta-analysis, ethnography, literature review, experiment'),
-      sample_and_data: text('Who or what was studied, how many subjects, where the data came from, and the time period covered'),
-      findings: text('What the results showed, in one or two paragraphs. Start with the answer to the research question. Include results that were not significant.'),
-      key_results: list(
-        'The main results one by one, at most 12',
-        object({ result: text('The result in one sentence, with its numbers (effect size, confidence interval, p-value) when given'), quote: text('The sentence in the paper that reports it, copied word for word') })
+      title: text("The paper's full title. For any other document, its subject in a few words."),
+      research_type: {
+        type: 'string',
+        enum: ['not a study', 'qualitative', 'quantitative', 'mixed methods', 'literature review', 'theoretical'],
+        description: 'The kind of study the document itself reports, or "not a study"',
+      },
+      authors: list("The document's own authors, as printed. Not authors it cites."),
+      year: text('Year of publication, if the document gives it'),
+      overview: text('An academic abstract of one or two paragraphs: the subject, its central claims and the conclusion'),
+      explanation: list(
+        'The explanation in 4 to 8 sections that build on each other and cover the whole document',
+        object({ heading: text('What the section is about, in a few words'), text: text('One to three paragraphs') })
       ),
-      implications: text('What the authors say the results mean in practice or for theory'),
-      key_figures: list('Every number, percentage, p-value, effect size, sample size or measurement mentioned in the paper, with a few words saying what it is'),
-      citations: list('Each reference from the bibliography in its original formatted form. Empty if the text has no bibliography.'),
-      limitations: text('Weaknesses the authors themselves admitted: methodology gaps, small sample, bias, missing variables'),
-      future_research: text('What the authors suggested should be studied next'),
-    },
-    suitable: {
-      check: 'It is suitable only if it is an actual academic paper or study: a peer-reviewed study, thesis or research article. A news article, blog post, book chapter or general document is not.',
-      rejection: "This doesn't look like an academic paper.",
-      advice: 'Academic research is made for studies, theses and research articles. Try Knowledge base or Student summary for this document.',
+      key_terms: list('The technical terms and theories needed to discuss the subject, at most 15', object({ term: text('The term'), definition: text('A precise definition, as this document uses it') })),
+      key_results: list(
+        "The main results one by one, at most 12. For a paper its own results, otherwise the most important evidence the document gives, with who found it.",
+        object({ result: text('The result in one sentence, with its numbers (effect size, confidence interval, p-value) when given'), quote: text('The sentence in the document that reports it, copied word for word') })
+      ),
+      debates: list('What is disputed, criticized or not yet known, according to the document, at most 8. One or two sentences each.'),
+      hypothesis: text('Only for a study: the specific claim or question the researchers were trying to prove or answer'),
+      methodology: text('Only for a study: the specific method used, e.g. randomized controlled trial, survey, case study, meta-analysis, ethnography, literature review, experiment'),
+      sample_and_data: text('Only for a study: who or what was studied, how many subjects, where the data came from, and the time period covered'),
+      findings: text('Only for a study: what the results showed, in one or two paragraphs. Start with the answer to the research question. Include results that were not significant.'),
+      implications: text('What the document says follows from this, in practice or for theory'),
+      key_figures: list(
+        'Numbers worth citing, with a few words saying what each is. For a study: every percentage, p-value, effect size, sample size and measurement it reports. Otherwise at most 15.'
+      ),
+      citations: list('References from the bibliography in their original formatted form. For a study: every one of them. Otherwise only the works that the explanation, key_results and debates rest on. Empty if the text has no bibliography.'),
+      limitations: text('Only for a study: weaknesses the authors themselves admitted: methodology gaps, small sample, bias, missing variables'),
+      future_research: text('Only for a study: what the authors suggested should be studied next'),
     },
     mergeRules: [
-      'The results describe one paper, so findings must cover the results from every part.',
-      'Take title, authors and year from the first part that has them. Later parts may name authors of other papers.',
-      'Keep at most 12 key_results. Copy every quote exactly.',
+      'The results describe one document. The explanation still has 4 to 8 sections, and covers every part.',
+      'Take title, research_type, authors and year from the first part that has them. Later parts may name authors of other works.',
+      'Keep at most 15 key_terms, 12 key_results and 8 debates. Copy every quote exactly.',
     ],
-    limits: { key_results: 12 },
+    limits: { key_terms: 15, key_results: 12, debates: 8 },
     quoted: ['key_results'],
     exact: ['key_results', 'key_figures'],
     joined: {
@@ -182,19 +208,84 @@ Simple never means wrong: keep every number, name and condition correct, and lea
     suitable: {
       check: 'It is suitable only if it contains meaningful data, statistics or measurable metrics. A novel, poem or purely narrative text without data is not.',
       rejection: "This document doesn't contain enough data to analyze.",
-      advice: 'Analytics is made for financial and business reports, survey results, market analysis and research statistics. Try Knowledge base or Student summary for this document.',
+      advice: 'Numbers is made for financial and business reports, survey results, market analysis and research statistics. Try Key facts or Simple summary for this document.',
     },
     mergeRules: ['The limits above apply to the combined result, not to each part.', 'Join the values of a dataset that continues from one part to the next.'],
     limits: { key_metrics: 20, trends: 8, patterns: 8, anomalies: 8, data_sources: 8, insights: 8, visualizable_data: 5 },
     exact: ['headline', 'key_metrics', 'trends', 'patterns', 'anomalies', 'insights', 'visualizable_data'],
     joined: {},
   },
+
+  // These two are put together, checked and cut to size in cards.ts
+  flashcards: {
+    prompt: `You are writing flashcards from a document, ${FOR_WHOM}.
+
+- One idea per card. When an answer has several parts, make several cards.
+- The front is a question or a term with one right answer, and it doesn't give that answer away.
+- The back is what someone would say from memory: a few words, or one short sentence. Keep the condition, unit or name that makes it correct.
+${ENTRY_RULES}`,
+    fields: {
+      title: text('What the document is about, in a few words'),
+      cards: list(
+        'The flashcards, most important first',
+        object({
+          quote: text('The sentence in the document that proves the answer, copied word for word'),
+          front: text('The question or term'),
+          back: text('The answer, short enough to recall'),
+          topic: TOPIC,
+        })
+      ),
+    },
+    mergeRules: [],
+    limits: {},
+    joined: {},
+  },
+
+  quiz: {
+    prompt: `You are writing a quiz about a document, ${FOR_WHOM}. It is also printed and handed out, for example after a training.
+
+- About four out of five are choice questions with one right and three wrong options. The others are statements that are true or false, about as many of each.
+- Test understanding where the document allows it: what applies in a situation, why something happens, what the difference is. Not only what a word means.
+- Exactly one option is right, and the document settles it. The wrong ones are clearly wrong to someone who knows the document, and believable to someone who doesn't: the same kind of thing, about the same length, written in the same style.
+- Never use "all of the above", "none of the above" or an option that combines others. Don't number the options.
+- A true or false statement is one plain claim, without "not" and without tricks. A false one is wrong in one thing that matters.
+- The explanation says in one or two short sentences why the answer is right. Never refer to options by letter or position.
+${ENTRY_RULES}`,
+    fields: {
+      title: text('What the document is about, in a few words'),
+      true_label: text('The word for "True" as an answer, in the language of the document'),
+      false_label: text('The word for "False" as an answer, in the language of the document'),
+      questions: list(
+        'The questions, most important first',
+        object({
+          quote: text('The sentence in the document that settles the answer, copied word for word'),
+          kind: { type: 'string', enum: ['choice', 'true statement', 'false statement'] },
+          question: text('The question, or the statement to judge'),
+          correct: text('Only for a choice question: the right option'),
+          wrong: list('Only for a choice question: exactly three wrong options'),
+          explanation: text('Why the answer is right'),
+          topic: TOPIC,
+        })
+      ),
+    },
+    mergeRules: [],
+    limits: {},
+    joined: {},
+  },
 }
 
 // gap says what is missing or was done differently, for the run's note
-export async function runMode(client: ClaudeClient, model: string, mode: DocumentMode, documentText: string, hooks: Hooks): Promise<{ data: DocumentData; gap?: string }> {
+export async function runMode(
+  client: ClaudeClient,
+  model: string,
+  mode: PromptMode,
+  documentText: string,
+  { amount }: Pick<ProcessOptions, 'amount'>,
+  hooks: Hooks
+): Promise<{ data: DocumentData; gap?: string }> {
   const spec = MODES[mode]
-  const parts = splitDocument(documentText)
+  const parts = splitDocument(documentText, isCardMode(mode) ? cardParts(mode, amount, documentText.length, charsPerToken(documentText)) : 1)
+  const wanted = isCardMode(mode) ? entryCount(mode, amount, documentText.length) : 0
   const steps = parts.length > 1 ? parts.length + 1 : 1
   let done = 0
   const showProgress = () => {
@@ -202,11 +293,15 @@ export async function runMode(client: ClaudeClient, model: string, mode: Documen
     else if (done < parts.length) hooks.onProgress(`Reading part ${done + 1} of ${parts.length}…`, done, steps)
   }
   let decided = !spec.suitable
+  let topics: string[] = []
+  // Every part writes its share, by length
+  const extra = (part: string) => (isCardMode(mode) ? entryRequest(mode, Math.ceil((wanted * part.length) / documentText.length), topics) : '')
   const read = async (parts: string[]) =>
     readPieces(
+      client,
       parts,
       async (part) => {
-        const result = await readPart(client, model, spec, part, part !== documentText, !decided)
+        const result = await readPart(client, model, spec, part, { isPart: part !== documentText, decide: !decided, extra: extra(part) })
         decided = true
         return result
       },
@@ -219,34 +314,52 @@ export async function runMode(client: ClaudeClient, model: string, mode: Documen
 
   showProgress()
   // Parts go one by one until one could be read: it decides whether the document is suitable, so an unsuitable one costs no more than that
-  const outcomes: Awaited<ReturnType<typeof read>> = []
+  const outcomes: Awaited<ReturnType<typeof read>>['outcomes'] = []
+  let ended: unknown
   let next = 0
-  while (next < parts.length && !outcomes.some((o) => 'result' in o)) {
-    outcomes.push(...(await read([parts[next++]])))
+  const readNext = async (count: number) => {
+    const batch = await read(parts.slice(next, next + count))
+    next += count
+    outcomes.push(...batch.outcomes)
+    ended = batch.ended
+  }
+  while (next < parts.length && !ended && !outcomes.some((o) => 'result' in o)) {
+    await readNext(1)
     const last = outcomes[outcomes.length - 1]
     // With Claude down, the other parts would fail the same way
     if ('error' in last && isOutage(last.error)) break
   }
   const results = () => outcomes.flatMap((o) => ('result' in o ? [o.result] : []))
-  if (!results().length) throw outcomes.flatMap((o) => ('error' in o ? [o.error] : []))[0]
-  outcomes.push(...(await read(parts.slice(next))))
+  if (!results().length) throw ended ?? outcomes.flatMap((o) => ('error' in o ? [o.error] : []))[0]
+  if (isCardMode(mode)) topics = topicsOf(results())
+  // After Stop or an account error these are only counted, not sent
+  if (next < parts.length) await readNext(parts.length)
 
   const notes: string[] = []
-  const missing = outcomes.length - results().length
+  const failed = outcomes.flatMap((o) => ('error' in o ? [o.error] : []))
+  const notReached = failed.filter((error) => error === ended).length
+  const missing = failed.length - notReached
+  if (notReached) notes.push(describeEnd(ended, notReached, outcomes.length, 'parts'))
   if (missing) notes.push(`${missing} of ${outcomes.length} parts couldn't be read, so what they say is missing here.`)
   if (results().length > 1) hooks.onProgress('Putting the parts together…', steps - 1, steps)
+  if (isCardMode(mode)) {
+    const joined = joinEntries(mode, results(), documentText, wanted)
+    hooks.onProgress('Finished', 1, 1)
+    return withNotes(joined.data, [...notes, ...joined.notes])
+  }
   const merged = await mergeResults(client, model, spec, results(), () => {
     notes.push("The results of the parts were joined without Claude, so they may repeat themselves.")
   })
   hooks.onProgress('Finished', 1, 1)
   const checked = checkEvidence(spec, applyLimits(spec, merged), documentText)
-  notes.push(...checked.notes)
-  return { data: checked.result as DocumentData, ...(notes.length && { gap: [...new Set(notes)].join(' ') }) }
+  return withNotes(checked.result as DocumentData, [...notes, ...checked.notes])
 }
 
+const withNotes = (data: DocumentData, notes: string[]) => ({ data, ...(notes.length && { gap: [...new Set(notes)].join(' ') }) })
+
 // Parts of roughly equal size, so the last one isn't a few leftover lines
-export function splitDocument(documentText: string): string[] {
-  const count = Math.ceil(documentText.length / PART_CHARS)
+export function splitDocument(documentText: string, atLeast = 1): string[] {
+  const count = Math.max(atLeast, Math.ceil(documentText.length / PART_CHARS))
   return count > 1 ? splitEvenly(documentText, count) : [documentText]
 }
 
@@ -255,10 +368,13 @@ function splitEvenly(documentText: string, count: number): string[] {
   return chunkText(documentText, Math.ceil((documentText.length / count) * 1.1))
 }
 
-async function readPart(client: ClaudeClient, model: string, spec: ModeSpec, part: string, isPart: boolean, decide: boolean): Promise<Result> {
+// extra: what this one request asks for on top of the mode's instructions
+type PartRequest = { isPart: boolean; decide: boolean; extra: string }
+
+async function readPart(client: ClaudeClient, model: string, spec: ModeSpec, part: string, request: PartRequest): Promise<Result> {
   const { suitable } = spec
   const schema = object(spec.fields)
-  if (!suitable || !decide) return (await askForJson(client, model, readPrompt(spec, part, isPart, false), schema)) as Result
+  if (!suitable || !request.decide) return (await askForJson(client, model, readPrompt(spec, part, { ...request, decide: false }), schema)) as Result
 
   // The decision comes first in the schema, so Claude makes it before writing any result
   const decision = object({
@@ -266,13 +382,13 @@ async function readPart(client: ClaudeClient, model: string, spec: ModeSpec, par
     reason: text('One short sentence saying what the document is instead, if it is not suitable. Otherwise empty.'),
     result: { anyOf: [schema, { type: 'null' }] },
   })
-  const reply = (await askForJson(client, model, readPrompt(spec, part, isPart, true), decision)) as { suitable: boolean; reason: string; result: Result | null }
+  const reply = (await askForJson(client, model, readPrompt(spec, part, request), decision)) as { suitable: boolean; reason: string; result: Result | null }
   if (!reply.suitable) throw new WholeDocumentError([suitable.rejection, reply.reason.trim(), suitable.advice].filter(Boolean).join(' '))
   if (!reply.result) throw new Error("Claude's reply had no result in it. Try again.")
   return reply.result
 }
 
-function readPrompt(spec: ModeSpec, part: string, isPart: boolean, decide: boolean): string {
+function readPrompt(spec: ModeSpec, part: string, { isPart, decide, extra }: PartRequest): string {
   return [
     spec.prompt,
     decide && spec.suitable
@@ -281,6 +397,7 @@ function readPrompt(spec: ModeSpec, part: string, isPart: boolean, decide: boole
     isPart
       ? 'The text below is one part of a longer document. Use only what this part says. Where it says nothing about a field, return an empty string or an empty list.'
       : '',
+    extra,
     "Use only what the document says. Add nothing you know from elsewhere, even when you recognize the topic: no places, names, dates or numbers the document leaves out.",
     'Write everything in the same language as the document.',
     `Document text:\n${part}`,
@@ -307,26 +424,34 @@ async function askToMerge(client: ClaudeClient, model: string, spec: ModeSpec, s
     const merged: Result[] = []
     for (const group of groups) merged.push(group.length > 1 ? await askToMerge(client, model, spec, schema, group, onFallback) : group[0])
     // Results joined without Claude don't get shorter, so asking again could go on forever
-    return merged.length < results.length && groupBySize(merged).length < groups.length ? askToMerge(client, model, spec, schema, merged, onFallback) : joinResults(merged, onFallback)
+    return merged.length < results.length && groupBySize(merged).length < groups.length ? askToMerge(client, model, spec, schema, merged, onFallback) : joinResults(spec, merged, onFallback)
   }
   try {
     return (await askForJson(client, model, mergePrompt(spec, results), schema)) as Result
   } catch {
     // Whatever went wrong (or Stop), every part has been read and paid for by now
-    return joinResults(results, onFallback)
+    return joinResults(spec, results, onFallback)
   }
 }
 
 // The parts put together without Claude: lists after each other, texts as paragraphs, and the first answer for anything short
-function joinResults(results: Result[], onFallback: () => void): Result {
+function joinResults(spec: ModeSpec, results: Result[], onFallback: () => void): Result {
   onFallback()
   const join = (field: string) => {
     const values = results.map((r) => r[field])
-    if (Array.isArray(values[0])) return [...new Map(values.flat().map((entry) => [JSON.stringify(entry), entry])).values()]
+    // A list that is cut to a few entries afterwards takes turns, or only the first part would be left in it
+    const entries = () => (field in spec.limits ? takeTurns(values as unknown[][]) : values.flat())
+    if (Array.isArray(values[0])) return [...new Map(entries().map((entry) => [JSON.stringify(entry), entry])).values()]
     const texts = [...new Set((values as string[]).filter((v) => v.trim()))]
     return JOINED_TEXTS.includes(field) ? texts.join('\n\n') : (texts[0] ?? '')
   }
   return Object.fromEntries(Object.keys(results[0]).map((field) => [field, join(field)]))
+}
+
+// The first entry of every list, then the second of every list, and so on
+function takeTurns(lists: unknown[][]): unknown[] {
+  const longest = lists.reduce((most, list) => Math.max(most, list.length), 0)
+  return Array.from({ length: longest }, (_, i) => lists.flatMap((list) => list.slice(i, i + 1))).flat()
 }
 
 function groupBySize(results: Result[]): Result[][] {

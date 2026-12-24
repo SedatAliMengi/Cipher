@@ -7,6 +7,9 @@ import Passage from './Passage'
 import { locateQuote, type QuoteMatch } from './quote'
 import type { Row } from './usePairs'
 
+// Stays open or closed while going through the questions
+let extrasOpen = false
+
 type Props = {
   row: Row
   position: string
@@ -24,7 +27,7 @@ type Props = {
 export default function PairDetail({ row: { pair, split }, position, chunks, draft, onDraft, onEdit, onSave, onCancel, onToggleChecked, onDelete }: Props) {
   const incomplete = !!draft && (!draft.instruction.trim() || !draft.output.trim())
   return (
-    <section className="ds-detail" aria-label="Selected pair">
+    <section className="ds-detail" aria-label="Selected question">
       <div className="ds-bar">
         {draft ? (
           <>
@@ -36,13 +39,13 @@ export default function PairDetail({ row: { pair, split }, position, chunks, dra
             </Button>
             {incomplete && (
               <span className="ds-bar-note" role="status">
-                A pair needs a question and an answer.
+                Fill in both the question and the answer.
               </span>
             )}
           </>
         ) : (
           <>
-            <Button small className={pair.checked ? 'ds-is-checked' : ''} aria-pressed={!!pair.checked} title={pair.checked ? 'Take the check mark off' : 'Mark as checked and go to the next pair'} onClick={onToggleChecked}>
+            <Button small className={pair.checked ? 'ds-is-checked' : ''} aria-pressed={!!pair.checked} title={pair.checked ? 'Take the check mark off' : 'Mark as checked and go to the next question'} onClick={onToggleChecked}>
               <CheckIcon size={15} />
               {pair.checked ? 'Checked' : 'Mark as checked'} <kbd>C</kbd>
             </Button>
@@ -66,24 +69,29 @@ export default function PairDetail({ row: { pair, split }, position, chunks, dra
           <article className="ds-pair" tabIndex={0} aria-label="Question and answer" data-scrolls>
             <h2>{pair.instruction}</h2>
             <p className="ds-answer">{pair.output}</p>
-            {pair.variants.length > 0 && (
-              <div className="ds-extra">
-                <h3>Reworded questions</h3>
-                <ul>
-                  {pair.variants.map((variant, i) => (
-                    <li key={i}>{variant}</li>
-                  ))}
-                </ul>
-              </div>
+            {(pair.variants.length > 0 || pair.rejected) && (
+              <details className="ds-extras" open={extrasOpen} onToggle={(e) => (extrasOpen = e.currentTarget.open)}>
+                <summary>Extras for training an AI</summary>
+                {pair.variants.length > 0 && (
+                  <div className="ds-extra">
+                    <h3>The same question in other words</h3>
+                    <ul>
+                      {pair.variants.map((variant, i) => (
+                        <li key={i}>{variant}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {pair.rejected && (
+                  <div className="ds-extra">
+                    <h3>A wrong answer</h3>
+                    <p className="ds-extra-hint">Wrong on purpose, to teach an AI which answer is better.</p>
+                    <p>{pair.rejected}</p>
+                  </div>
+                )}
+              </details>
             )}
-            {pair.rejected && (
-              <div className="ds-extra">
-                <h3>Flawed answer</h3>
-                <p className="ds-extra-hint">Wrong on purpose. Preference training uses it to teach a model which answer is better.</p>
-                <p>{pair.rejected}</p>
-              </div>
-            )}
-            {split && <p className="ds-split">{split === 'training' ? 'Used for training.' : 'Set aside for validation, so it is never trained on.'}</p>}
+            {split && <p className="ds-split">{split === 'training' ? 'Used for training.' : 'Set aside for testing, so it is never trained on.'}</p>}
           </article>
         )}
         <Source pair={pair} chunks={chunks} />
@@ -107,7 +115,7 @@ function Editor({ draft, onDraft, onSave, onCancel }: { draft: Draft; onDraft: (
     <form
       ref={form}
       className="ds-pair ds-editor"
-      aria-label="Edit pair"
+      aria-label="Edit question and answer"
       onKeyDown={(e) => {
         if (e.key === 'Escape') onCancel()
         else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) onSave()
@@ -117,8 +125,8 @@ function Editor({ draft, onDraft, onSave, onCancel }: { draft: Draft; onDraft: (
     >
       {field('instruction', 'Question')}
       {field('output', 'Answer')}
-      {field('variants', 'Reworded questions', 'One on each line.')}
-      {field('rejected', 'Flawed answer', 'Wrong on purpose, for preference training. Leave it empty to skip.')}
+      {field('variants', 'The same question in other words', 'One on each line.')}
+      {field('rejected', 'A wrong answer', 'Wrong on purpose, to teach an AI which answer is better. Leave it empty to skip.')}
     </form>
   )
 }
@@ -144,12 +152,12 @@ function Source({ pair, chunks }: { pair: Pair; chunks: Chunk[] }) {
   const found = useMemo(() => findPassage(pair, chunks), [source, chunk, quote, chunks])
 
   let problem = ''
-  if (!found) problem = 'The passage this pair came from is not in this dataset.'
-  else if (!quote) problem = 'This pair has no quote, so nothing is marked in its passage.'
-  else if (!found.complete) problem = found.ranges.length ? 'Only part of the quote could be found in this passage.' : "The quote couldn't be found in this passage."
+  if (!found) problem = 'The text this answer came from is not in this dataset.'
+  else if (!quote) problem = 'This answer has no quote, so nothing is marked in the text.'
+  else if (!found.complete) problem = found.ranges.length ? 'Only part of the quote could be found in this text.' : "The quote couldn't be found in this text."
 
   return (
-    <Passage source={source} chunk={chunk} text={found?.chunk.text ?? ''} ranges={found?.ranges ?? NONE}>
+    <Passage heading="Where the answer comes from" source={source} chunk={chunk} text={found?.chunk.text ?? ''} ranges={found?.ranges ?? NONE}>
       {problem && (
         <div className="ds-lost">
           <p>{problem}</p>

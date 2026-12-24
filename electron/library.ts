@@ -87,7 +87,7 @@ export function createLibrary(folder: string) {
           await fs.promises.utimes(file, now, now)
           await move(file, fileFor(trash, id))
         } catch (err) {
-          if (!isMissing(err)) throw new Error(`This run couldn't be deleted: ${describeFileError(err)}`)
+          if (!isMissing(err)) throw new Error(`This result couldn't be deleted: ${describeFileError(err)}`)
         }
         entries.delete(id)
         await saveIndex(entries)
@@ -100,7 +100,7 @@ export function createLibrary(folder: string) {
         // Undo pressed twice: it's already back
         if (!fs.existsSync(file)) {
           await move(fileFor(trash, id), file).catch((err) => {
-            throw new Error(isMissing(err) ? "This run isn't in Cipher's trash any more, so it can't be restored." : `This run couldn't be restored: ${describeFileError(err)}`)
+            throw new Error(isMissing(err) ? "This result isn't in Cipher's trash any more, so it can't be restored." : `This result couldn't be restored: ${describeFileError(err)}`)
           })
         }
         const summary = summarize(await readRun(folder, id))
@@ -120,10 +120,10 @@ export function createLibrary(folder: string) {
   }
 }
 
-const GONE = "This run isn't in the library any more. It may have been deleted."
+const GONE = "This result isn't in the library any more. It may have been deleted."
 
 function fileFor(folder: string, id: string): string {
-  if (typeof id !== 'string' || !ID.test(id)) throw new Error("This isn't a valid run.")
+  if (typeof id !== 'string' || !ID.test(id)) throw new Error("This isn't a valid result.")
   return path.join(folder, `${id}.json`)
 }
 
@@ -141,10 +141,10 @@ async function readRun(folder: string, id: string): Promise<Run> {
   try {
     text = await fs.promises.readFile(file, 'utf8')
   } catch (err) {
-    throw new Error(isMissing(err) ? GONE : `This run couldn't be read: ${describeFileError(err)}`)
+    throw new Error(isMissing(err) ? GONE : `This result couldn't be read: ${describeFileError(err)}`)
   }
   const run = parseJson(text) as Run | undefined
-  if (!isSummary(run) || run.id !== id || !run.data || typeof run.data !== 'object') throw new Error(`This run's file is damaged and can't be opened: ${file}`)
+  if (!isSummary(run) || run.id !== id || !run.data || typeof run.data !== 'object') throw new Error(`This result's file is damaged and can't be opened: ${file}`)
   return run
 }
 
@@ -190,8 +190,8 @@ function isSummary(value: unknown): value is RunSummary {
 }
 
 function summarize(run: Run): RunSummary {
-  const { id, kind, mode, origin, title, sources, createdAt, updatedAt, costUsd, pairs, failed } = run
-  return { id, kind, mode, origin, title, sources, createdAt, updatedAt, costUsd, ...(pairs !== undefined && { pairs }), ...(failed !== undefined && { failed }) }
+  const { id, kind, mode, origin, title, sources, createdAt, updatedAt, costUsd, pairs, failed, skipped } = run
+  return { id, kind, mode, origin, title, sources, createdAt, updatedAt, costUsd, ...(pairs !== undefined && { pairs }), ...(failed !== undefined && { failed }), ...(skipped !== undefined && { skipped }) }
 }
 
 const tidy = (title: string) => String(title).replace(/\s+/g, ' ').trim()

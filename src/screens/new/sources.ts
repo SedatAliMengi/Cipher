@@ -1,4 +1,4 @@
-import type { Mode, SourceRef } from '../../../electron/types'
+import type { Amount, Mode, SourceRef } from '../../../electron/types'
 import { plural } from '../../lib/format'
 
 export const sourceKey = (s: SourceRef) => (s.kind === 'file' ? s.path : s.url)
@@ -50,11 +50,26 @@ export function countLabel(sources: SourceRef[]): string {
 
 const OUTPUTS: Record<Mode, [one: string, many: string]> = {
   'ai-data': ['training data', 'training data'],
-  'knowledge-base': ['a knowledge base', 'knowledge bases'],
-  'student-summary': ['a student summary', 'student summaries'],
-  'academic-research': ['research notes', 'research notes'],
-  analytics: ['analytics', 'analytics'],
+  'knowledge-base': ['key facts', 'key facts'],
+  'student-summary': ['a summary', 'summaries'],
+  'academic-research': ['an explanation', 'explanations'],
+  analytics: ['an overview of the numbers', 'overviews of the numbers'],
+  flashcards: ['flashcards', 'flashcards'],
+  quiz: ['a quiz', 'quizzes'],
+  'plain-text': ['clean text', 'clean text'],
 }
 
+export const AMOUNTS: { value: Amount; label: string }[] = [
+  { value: 'few', label: 'Fewer' },
+  { value: 'normal', label: 'Normal' },
+  { value: 'many', label: 'More' },
+]
+
+const output = (mode: Mode, sources: SourceRef[]) => OUTPUTS[mode][sources.length > 1 ? 1 : 0]
+
 // Document modes give each file its own result
-export const startLabel = (mode: Mode, sources: SourceRef[]) => `Make ${OUTPUTS[mode][sources.length > 1 ? 1 : 0]} from ${countLabel(sources)}`
+export const startLabel = (mode: Mode, sources: SourceRef[]) => `Make ${output(mode, sources)}${sources.length ? ` from ${countLabel(sources)}` : ''}`
+export const workingLabel = (mode: Mode, sources: SourceRef[]) => `Making ${output(mode, sources)}${sources.length > 1 ? ` from ${countLabel(sources)}` : ''}`
+
+// A PDF is the only file that can be read with or without its pictures
+export const hasPdf = (sources: SourceRef[]) => sources.some((s) => /\.pdf$/i.test(s.name))

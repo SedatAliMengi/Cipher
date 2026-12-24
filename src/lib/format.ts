@@ -1,14 +1,30 @@
 import type { Mode, RunKind } from '../../electron/types'
 
-export const MODES: { id: Mode; label: string; description: string }[] = [
-  { id: 'ai-data', label: 'AI training data', description: 'Question and answer pairs, each backed by a quote from the document' },
-  { id: 'knowledge-base', label: 'Knowledge base', description: 'Facts with their quotes, concepts, names and open questions, for search or a personal AI' },
-  { id: 'student-summary', label: 'Student summary', description: 'Study notes in plain language, with comparisons and common mix-ups' },
-  { id: 'academic-research', label: 'Academic research', description: "A paper's question, methods, limits and results, with the sentences that report them" },
-  { id: 'analytics', label: 'Analytics', description: 'Metrics, trends and insights, with the key numbers checked against the source' },
+// AI training data is on the shelf (December 2026): it isn't offered for new jobs, but saved datasets still open.
+// Turning this back on brings it back to the New screen and the sidebar.
+export const TRAINING_DATA = false as boolean
+
+// `ink` is the mode's highlighter: --ink-<name> in tokens.css
+export type ModeInfo = { id: Mode; label: string; description: string; ink: string }
+
+const ALL_MODES: ModeInfo[] = [
+  { id: 'student-summary', label: 'Simple summary', description: 'The whole document in everyday words', ink: 'summary' },
+  { id: 'flashcards', label: 'Flashcards', description: 'Questions on one side, answers on the other. Opens in Anki too', ink: 'flashcards' },
+  { id: 'quiz', label: 'Quiz', description: 'Test yourself, or print it for others', ink: 'quiz' },
+  { id: 'academic-research', label: 'In-depth explanation', description: 'The subject at university level. For a research paper, also its method and results', ink: 'academic' },
+  { id: 'knowledge-base', label: 'Key facts', description: 'Facts with their quotes, terms, names and open questions, to look things up', ink: 'knowledge' },
+  { id: 'analytics', label: 'Numbers', description: 'The figures that matter in a report, and what they mean', ink: 'analytics' },
+  { id: 'plain-text', label: 'Clean text', description: 'Just the text of the file, tidied up. Free for most files', ink: 'text' },
+  { id: 'ai-data', label: 'AI training data', description: 'Questions and answers, each backed by a quote from the document', ink: 'training' },
 ]
 
-export const modeLabel = (mode: Mode) => MODES.find((m) => m.id === mode)?.label ?? mode
+// What new jobs can make
+export const MODES = ALL_MODES.filter((m) => m.id !== 'ai-data' || TRAINING_DATA)
+
+export const modeInfo = (mode: Mode): ModeInfo => ALL_MODES.find((m) => m.id === mode) ?? { id: mode, label: mode, description: '', ink: 'summary' }
+export const modeLabel = (mode: Mode) => modeInfo(mode).label
+// For style={{ '--ink': modeInk(mode) }}
+export const modeInk = (mode: Mode) => `var(--ink-${modeInfo(mode).ink})`
 
 export const isDatasetKind = (kind: RunKind) => kind === 'ai-data' || kind === 'combined'
 

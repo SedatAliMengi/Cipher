@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react'
 import type { Dataset } from './doc'
 
 type Bar = { label: string; value: string; number: number; unit: string }
@@ -21,12 +22,36 @@ function parseSet(values: string[]): Bar[] | null {
   return bars.every((bar) => bar && bar.unit === bars[0]?.unit) ? (bars as Bar[]) : null
 }
 
+// The bars are drawn once, when the chart first comes into view
+function useSeen() {
+  const ref = useRef<HTMLTableElement>(null)
+  const [seen, setSeen] = useState(false)
+  useEffect(() => {
+    if (!ref.current) return
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) return
+        setSeen(true)
+        observer.disconnect()
+      },
+      { rootMargin: '0px 0px -80px' }
+    )
+    observer.observe(ref.current)
+    return () => observer.disconnect()
+  }, [])
+  return { ref, seen }
+}
+
+// Later bars wait a little, but a long chart is still drawn in a moment
+const delay = (index: number) => `${Math.min(index * 28, 280)}ms`
+
 function BarChart({ label, bars }: { label: string; bars: Bar[] }) {
   const min = Math.min(0, ...bars.map((b) => b.number))
   const range = Math.max(0, ...bars.map((b) => b.number)) - min || 1
   const percent = (n: number) => `${(n / range) * 100}%`
+  const { ref, seen } = useSeen()
   return (
-    <table className="res-chart">
+    <table ref={ref} className="res-chart" data-seen={seen || undefined}>
       <caption>{label}</caption>
       <tbody>
         {bars.map((bar, i) => (
@@ -34,7 +59,7 @@ function BarChart({ label, bars }: { label: string; bars: Bar[] }) {
             <th scope="row">{bar.label}</th>
             <td className="res-track" aria-hidden="true">
               <div>
-                <span className="res-bar" data-negative={bar.number < 0 || undefined} style={{ left: percent(Math.min(bar.number, 0) - min), width: percent(Math.abs(bar.number)) }} />
+                <span className="res-bar-fill" data-negative={bar.number < 0 || undefined} style={{ left: percent(Math.min(bar.number, 0) - min), width: percent(Math.abs(bar.number)), transitionDelay: delay(i) }} />
                 {min < 0 && <span className="res-zero" style={{ left: percent(-min) }} />}
               </div>
             </td>

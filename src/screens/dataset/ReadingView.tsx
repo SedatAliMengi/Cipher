@@ -18,7 +18,7 @@ export default function ReadingView({ kind, items }: Props) {
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState(0)
   const searchBox = useRef<HTMLDivElement>(null)
-  const noun = kind === 'chunks' ? 'chunk' : 'conversation'
+  const noun = kind === 'chunks' ? 'part' : 'conversation'
 
   const search = searchable(useDeferredValue(query).trim())
   const indexed = useMemo(() => (items as (Conversation | Chunk)[]).map((item) => ({ item, words: searchable(textOf(item)) })), [items])
@@ -33,7 +33,7 @@ export default function ReadingView({ kind, items }: Props) {
 
   return (
     <div className="ds-panes">
-      <section className="ds-side" aria-label={kind === 'chunks' ? 'Search chunks' : 'Conversations'}>
+      <section className="ds-side" aria-label={kind === 'chunks' ? 'Full text' : 'Conversations'}>
         <div className="ds-filters">
           <div
             ref={searchBox}
@@ -65,7 +65,7 @@ export default function ReadingView({ kind, items }: Props) {
                   <span className="ds-row-question">{titleOf(shown[i])}</span>
                   <span className="ds-row-meta">
                     {several && <span className="ds-row-source">{shown[i].source}</span>}
-                    <span>Chunk {shown[i].chunk}</span>
+                    <span>Part {shown[i].chunk}</span>
                   </span>
                 </button>
               </div>
@@ -94,7 +94,7 @@ export default function ReadingView({ kind, items }: Props) {
             {current.context && (
               <div className="ds-context">
                 <p>{current.context}</p>
-                <p className="ds-extra-hint">Written by Claude and placed before the passage, so a search can tell where it belongs.</p>
+                <p className="ds-extra-hint">A short introduction by Claude, so a search can tell where this part belongs.</p>
               </div>
             )}
           </Passage>

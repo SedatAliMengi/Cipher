@@ -16,7 +16,7 @@ export default function RenameDialog({ run, onClose }: { run: { id: string; titl
       >
         <label className="field">
           <span className="field-label">Title</span>
-          <input className="input" value={title} autoFocus onFocus={(e) => e.target.select()} onChange={(e) => setTitle(e.target.value)} />
+          <input className="input" value={title} maxLength={120} autoFocus onFocus={(e) => e.target.select()} onChange={(e) => setTitle(e.target.value)} />
         </label>
         <div className="dialog-actions">
           <Button onClick={onClose}>Cancel</Button>

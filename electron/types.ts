@@ -2,14 +2,21 @@
 import type { AiDataResult } from './aiData'
 import type { CombinedResult } from './combine'
 import type { DataKind } from './dataKinds'
+import type { DownloadFormat } from './downloads'
 import type { Pair } from './formats'
 
 export type SourceRef = { kind: 'file'; path: string; name: string } | { kind: 'url'; url: string; name: string }
 
-export type DocumentMode = 'knowledge-base' | 'student-summary' | 'academic-research' | 'analytics'
+// Everything that turns one document into one result. 'plain-text' only needs Claude for scans and images.
+export type DocumentMode = 'knowledge-base' | 'student-summary' | 'academic-research' | 'analytics' | 'flashcards' | 'quiz' | 'plain-text'
 export type Mode = DocumentMode | 'ai-data'
 
+// How many flashcards or quiz questions to make
+export type Amount = 'few' | 'normal' | 'many'
+
 export type ProcessOptions = {
+  // Flashcards and quiz
+  amount: Amount
   // Convert to AI Data: a second Claude pass checks every pair
   review: boolean
   // Convert to AI Data: reworded questions, wrong-answer (preference) pairs and conversations
@@ -29,7 +36,7 @@ export type Progress = { label: string; done: number; total: number }
 
 export type FileNote = { file: string; reason: string }
 
-// --- Results of the four document modes --------------------------------------------
+// --- Results of the document modes -------------------------------------------------
 
 export type Definition = { term: string; definition: string }
 export type Entity = { name: string; type: string; role: string }
@@ -57,14 +64,19 @@ export type StudentSummary = {
 }
 export type AcademicResearch = {
   title: string
+  research_type: string
   authors: string[]
   year: string
+  overview: string
+  explanation: { heading: string; text: string }[]
+  key_terms: Definition[]
+  key_results: { result: string; quote: string }[]
+  debates: string[]
+  // Empty unless the document itself reports a study, like limitations and future_research
   hypothesis: string
-  research_type: string
   methodology: string
   sample_and_data: string
   findings: string
-  key_results: { result: string; quote: string }[]
   implications: string
   key_figures: string[]
   citations: string[]
@@ -83,7 +95,15 @@ export type Analytics = {
   insights: string[]
   visualizable_data: { label: string; values: string[] }[]
 }
-export type DocumentData = KnowledgeBase | StudentSummary | AcademicResearch | Analytics
+// `quote` is the sentence in the document that proves the answer
+export type Flashcard = { front: string; back: string; topic: string; quote: string }
+export type Flashcards = { title: string; cards: Flashcard[] }
+// `answer` is the position of the right option. True-or-false questions have the options "True" and "False" (in the document's language).
+export type QuizQuestion = { question: string; options: string[]; answer: number; explanation: string; topic: string; quote: string }
+export type Quiz = { title: string; questions: QuizQuestion[] }
+// `text` is Markdown
+export type CleanText = { title: string; text: string; words: number }
+export type DocumentData = KnowledgeBase | StudentSummary | AcademicResearch | Analytics | Flashcards | Quiz | CleanText
 
 export type BatchItem = { name: string; method: string; text: string; data: DocumentData }
 export type BatchResult = { mode: DocumentMode; items: BatchItem[]; failures: FileNote[] }
@@ -106,8 +126,9 @@ type RunBase = {
   costUsd: number | null
   // Question-answer pairs, for datasets
   pairs?: number
-  // Files that couldn't be processed, for batches
+  // Files without a result, for batches, and how many of those were never started because the job ended early
   failed?: number
+  skipped?: number
 }
 
 // What lists show: everything except the content
@@ -116,7 +137,7 @@ export type RunSummary = RunBase & { kind: RunKind }
 export type Run = RunBase & {
   // How the document was read, e.g. "Read as: PDF text"
   note?: string
-  // The document's text, for the training entry of a single document
+  // The document's text as it was read. Empty for batches, and for clean text, which already is the text.
   sourceText: string
 } & (
     | { kind: 'document'; mode: DocumentMode; data: DocumentData }
@@ -168,7 +189,12 @@ export type CipherApi = {
   // Deleting moves a run to Cipher's own trash folder, where it stays for 30 days
   deleteRun: (id: string) => Promise<void>
   restoreRun: (id: string) => Promise<RunSummary>
+  // The whole run as a ZIP; how datasets are exported
   exportRun: (id: string) => Promise<{ success: boolean; filePath?: string }>
+  // One document in a format people can open. In a batch, `item` picks a file; without it every file is saved, together in a ZIP.
+  downloadRun: (id: string, format: DownloadFormat, item?: number) => Promise<{ success: boolean; filePath?: string }>
+  // Shows the file saved last in its folder
+  showLastDownload: () => Promise<void>
 
   updatePairs: (id: string, edits: PairEdits) => Promise<DatasetRun>
   combineRuns: (ids: string[], title: string) => Promise<RunSummary>

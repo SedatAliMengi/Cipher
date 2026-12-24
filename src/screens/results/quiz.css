@@ -1,0 +1,236 @@
+.qz-question {
+  margin-top: var(--s5);
+  animation: qz-in 240ms var(--ease-out);
+}
+
+@keyframes qz-in {
+  from {
+    transform: translateX(24px);
+    opacity: 0;
+  }
+}
+
+.qz-question h2 {
+  font-family: var(--serif);
+  font-size: 1.5rem;
+  font-weight: 550;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.qz-question h2:focus,
+.qz-score h2:focus {
+  outline: none;
+}
+
+.qz-options {
+  display: grid;
+  gap: var(--s2);
+  margin-top: var(--s5);
+}
+
+.qz-options button {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) max-content;
+  align-items: baseline;
+  gap: var(--s3);
+  width: 100%;
+  padding: 11px var(--s4);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--raised);
+  font-family: var(--serif);
+  font-size: var(--t-read);
+  line-height: 1.5;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: border-color var(--quick), background var(--quick), opacity var(--quick), transform var(--quick);
+}
+
+.qz-options button:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: var(--hover);
+}
+
+.qz-options button:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.qz-options button:disabled {
+  cursor: default;
+}
+
+.qz-options .qz-mark {
+  display: grid;
+  place-items: center;
+  align-self: start;
+  height: 1.5em;
+}
+
+/* The right answer gets a stroke of the highlighter */
+.qz-options [data-result='right'] {
+  border-color: transparent;
+  color: var(--ground);
+}
+
+.qz-options [data-result='right']::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border-radius: 6px 14px 8px 16px / 12px 7px 14px 6px;
+  background: var(--ink);
+  transform-origin: left;
+  animation: stroke 320ms var(--ease-out);
+}
+
+.qz-options [data-result='wrong'] {
+  border-color: var(--bad);
+  background: var(--bad-wash);
+}
+
+.qz-options [data-result='wrong'] > span:nth-child(2) {
+  text-decoration: line-through;
+  text-decoration-color: var(--bad);
+}
+
+.qz-options [data-result='wrong'] .qz-mark,
+.qz-options [data-result='wrong'] .qz-verdict {
+  color: var(--bad);
+}
+
+.qz-options [data-result='other'] {
+  opacity: 0.55;
+}
+
+.qz-verdict {
+  font-family: var(--sans);
+  font-size: var(--t-small);
+  font-weight: 600;
+}
+
+.qz-feedback {
+  display: grid;
+  justify-items: start;
+  gap: var(--s4);
+  margin-top: var(--s5);
+  padding-bottom: var(--s2);
+  font-family: var(--serif);
+  font-size: var(--t-read);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  animation: rise 240ms var(--ease-out);
+}
+
+.qz-feedback h3 {
+  margin-bottom: var(--s1);
+  font-family: var(--sans);
+  font-size: var(--t-head);
+}
+
+.qz-feedback .res-quote {
+  margin: 0;
+}
+
+.qz-feedback .button {
+  min-height: 42px;
+  font-family: var(--sans);
+}
+
+.qz-score {
+  display: grid;
+  justify-items: start;
+  gap: var(--s4);
+  padding: var(--s5) 0;
+}
+
+.qz-score h2 {
+  font-size: 2.5rem;
+  letter-spacing: -0.025em;
+}
+
+.qz-score p {
+  color: var(--text-2);
+}
+
+.qz-score div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}
+
+/* --- Questions with their answers, to read --- */
+
+.qz-list {
+  padding-left: 2.2em;
+  list-style: decimal;
+  font-family: var(--serif);
+  font-size: 1rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.qz-list > li {
+  padding: var(--s4) 0;
+}
+
+.qz-list > li::marker {
+  color: var(--text-3);
+  font-family: var(--sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.qz-list > li + li {
+  border-top: 1px solid var(--line);
+}
+
+.qz-list h3 {
+  font-size: var(--t-read);
+  line-height: 1.5;
+}
+
+.qz-list ul {
+  margin: var(--s2) 0;
+}
+
+.qz-list ul li {
+  display: grid;
+  grid-template-columns: 20px minmax(0, max-content) max-content;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 3px var(--s3);
+  margin-left: calc(-1 * var(--s3));
+  color: var(--text-2);
+}
+
+.qz-list [data-result='right'] {
+  width: fit-content;
+  border-radius: 3px 9px 4px 10px / 7px 4px 8px 3px;
+  background: color-mix(in srgb, var(--ink) 20%, transparent);
+  color: var(--text);
+}
+
+.qz-list [data-result='wrong'] {
+  color: var(--bad);
+}
+
+.qz-list [data-result='wrong'] > span:nth-child(2) {
+  text-decoration: line-through;
+}
+
+.qz-list .qz-verdict svg {
+  color: var(--ink);
+  vertical-align: -3px;
+}
+
+.qz-letter {
+  font-family: var(--sans);
+  font-size: var(--t-small);
+}
+
+.qz-list > li > p {
+  color: var(--text-2);
+}

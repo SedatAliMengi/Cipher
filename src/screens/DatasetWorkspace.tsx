@@ -1,8 +1,8 @@
-import { useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState, type CSSProperties } from 'react'
 import type { DatasetRun } from '../../electron/types'
 import { CloseIcon, DownloadIcon, EditIcon, TrashIcon } from '../components/icons'
 import { Button, IconButton, Notice, Segmented } from '../components/ui'
-import { formatCost, plural } from '../lib/format'
+import { formatCost, modeInk, plural } from '../lib/format'
 import { useRuns } from '../state/runs'
 import './dataset/dataset.css'
 import PairsView from './dataset/PairsView'
@@ -24,16 +24,16 @@ export default function DatasetWorkspace({ initial }: { initial: DatasetRun }) {
   // The list holds the newest title after a rename
   const summary = runs?.find((r) => r.id === run.id)
   const title = summary?.title ?? run.title
-  const facts = useMemo(() => describe(run, rows), [run, rows])
+  const { lead, details } = useMemo(() => describe(run, rows), [run, rows])
 
   const views: { value: View; label: string }[] = [
-    { value: 'pairs', label: 'Pairs' },
+    { value: 'pairs', label: 'Questions' },
     ...(conversations.length ? [{ value: 'conversations' as const, label: 'Conversations' }] : []),
-    ...(chunks.length ? [{ value: 'chunks' as const, label: 'Search chunks' }] : []),
+    ...(chunks.length ? [{ value: 'chunks' as const, label: 'Full text' }] : []),
   ]
 
   return (
-    <div className="ds-workspace">
+    <div className="ds-workspace" style={{ '--ink': modeInk('ai-data') } as CSSProperties}>
       <header className="ds-head">
         <div className="ds-title-row">
           <Title id={run.id} title={title} />
@@ -46,7 +46,15 @@ export default function DatasetWorkspace({ initial }: { initial: DatasetRun }) {
           </IconButton>
         </div>
         <div className="ds-facts-row">
-          <p className="ds-facts">{facts}</p>
+          <div className="ds-facts">
+            <p>{lead}</p>
+            {details && (
+              <details>
+                <summary>Details</summary>
+                <p>{details}</p>
+              </details>
+            )}
+          </div>
           {views.length > 1 && <Segmented label="View" value={view} options={views} onChange={setView} />}
         </div>
         <Problems run={run} />
@@ -70,7 +78,10 @@ function Title({ id, title }: { id: string; title: string }) {
   if (draft === null) {
     return (
       <div className="ds-title">
-        <h1 title={title}>{title}</h1>
+        <div className="ds-name">
+          <h1 title={title}>{title}</h1>
+          <span className="stroke" aria-hidden="true" />
+        </div>
         <IconButton
           label="Rename dataset"
           onClick={() => {
@@ -116,29 +127,33 @@ function Title({ id, title }: { id: string; title: string }) {
   )
 }
 
-// The dataset in a sentence or two
-function describe(run: DatasetRun, rows: Row[]): string {
+// What this is, and the numbers for those who want them
+function describe(run: DatasetRun, rows: Row[]): { lead: string; details: string } {
   const from = run.sources.length > 2 ? `${run.sources.length} sources` : run.sources.join(' and ')
   const checked = rows.filter((row) => row.pair.checked).length
   const count = (n: number) => n.toLocaleString('en-US')
-  const sentences = [`${plural(rows.length, 'pair')}${from && ` from ${from}`}, ${checked === rows.length && checked ? 'all' : checked ? count(checked) : 'none'} checked.`]
+  const lead = `Cipher turned ${from || 'your documents'} into ${plural(rows.length, 'question')} with answers. Pick one to see its answer, and where in the text it comes from.`
+  const sentences = [`You have checked ${checked === rows.length && checked ? 'all of them' : checked ? count(checked) : 'none of them yet'}.`]
 
   if (run.kind === 'combined') {
     const validation = rows.filter((row) => row.split === 'validation').length
-    sentences.push(`${count(rows.length - validation)} for training, ${count(validation)} set aside for validation.`)
+    sentences.push(`${count(rows.length - validation)} for training, ${count(validation)} set aside for testing.`)
     if (run.data.stats.duplicates_removed) sentences.push(`${plural(run.data.stats.duplicates_removed, 'duplicate')} removed.`)
   } else {
-    const { unverified, numbers = 0, review, duplicates } = run.data.stats.dropped
+    const { unverified, numbers = 0, wording = 0, review, duplicates } = run.data.stats.dropped
+    const references = run.data.stats.reference_chunks?.length
     const reasons = [
-      unverified && `${count(unverified)} with a quote that isn't in the source`,
-      numbers && `${count(numbers)} with a number that isn't in the source`,
+      unverified && `${count(unverified)} with a quote that isn't in the text`,
+      numbers && `${count(numbers)} with a number that isn't in the text`,
+      wording && `${count(wording)} that only made sense next to the text`,
       review && `${count(review)} that failed the second check`,
       duplicates && plural(duplicates, 'duplicate'),
     ].filter(Boolean)
+    if (references) sentences.push(`Cipher skipped ${plural(references, 'part')} of the document with only a list of references.`)
     if (reasons.length) sentences.push(`Cipher removed ${reasons.join(', ').replace(/, ([^,]*)$/, ' and $1')}.`)
   }
-  if (run.costUsd !== null) sentences.push(`Cost ${formatCost(run.costUsd)}.`)
-  return sentences.join(' ')
+  if (typeof run.costUsd === 'number') sentences.push(`Cost ${formatCost(run.costUsd)}.`)
+  return { lead, details: sentences.join(' ') }
 }
 
 function Problems({ run }: { run: DatasetRun }) {

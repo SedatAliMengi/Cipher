@@ -1,29 +1,47 @@
 # Cipher
 
-**Transform documents into knowledge.**
+**Turn documents into something you can use.**
 
-Cipher is a local desktop application that turns documents into structured, machine-readable data using AI.
+Cipher is a desktop app that reads your documents with AI and gives them back in a more useful form: explained in plain words, as flashcards, as a quiz, as a list of facts, or simply as clean text. Download the result as Word, PDF, Markdown, Anki cards or a spreadsheet.
 
-Give Cipher a document — a PDF, Word file, slide deck, spreadsheet, e-book, web page or even a photo of a page — and choose what to make: structured notes, or a dataset of question–answer pairs where every answer is backed by a word-for-word quote from the source. Everything you make is saved in a library on your computer, where you can read it, check and correct it, combine datasets and export them as ZIPs. You can process one document, many files or a whole folder in one go.
+It takes PDFs, Word files, slides, spreadsheets, e-books, web pages and photos of pages, one at a time or a whole folder in one go. It's made for anyone who has to get something out of documents: students, researchers, and people who read reports, contracts and manuals for work.
 
-> ⚠️ **Status: Work in Progress.** Cipher is currently a local-first personal tool, actively being built. A hosted web version is planned (see [Roadmap](#roadmap)).
+> **Status: work in progress.** Cipher is a local app for now. A website is planned (see [Roadmap](#roadmap)).
 
 ---
 
-## What it does
+## What it can make
 
-You give Cipher a document and a target format. It gives you back structured knowledge.
+| Result | What you get |
+|--------|--------------|
+| **Simple summary** | The document in everyday words: a one-line version, a short explanation, a comparison, key points, common mix-ups and the words to know |
+| **Flashcards** | Cards you can turn over and sort into "knew it" and "again" in the app, or open in Anki |
+| **Quiz** | Multiple choice and true-or-false questions with explanations, to take in the app or to print with the answers at the end |
+| **In-depth explanation** | The subject at university level, in sections, with key terms, main results, debates and the most relevant references. A research paper also gets its question, method, sample, findings and limitations |
+| **Key facts** | Facts with the sentences that state them, terms, people, places and names, and the questions the document leaves open |
+| **Numbers** | The figures that matter, how they changed and what they mean, with charts. For reports and surveys; documents without data are turned down |
+| **Clean text** | Just the text, tidied up, with its headings, lists and tables. Free, except for scans and images |
 
-It isn't a plain file converter — the model reads and interprets the document, then extracts information shaped for a specific use case. Each output mode returns its own JSON schema, optimized for what that data is actually for.
+**Checked against the document.** Every flashcard and quiz question must come with a sentence that really is in the document, and may not contain a number the document lacks, or it is left out. Quotes in Key facts and In-depth explanation are checked word for word, and statements with numbers that aren't in the document are removed there and in Numbers. The result says how many were left out. A Simple summary has no such check.
+
+### Downloads
+
+| Format | For |
+|--------|-----|
+| **Word, PDF** | Every kind of result. A quiz has its answers on a separate last page; flashcards can be cut out and folded |
+| **Markdown** | Obsidian, Notion and other note apps |
+| **Plain text** | Everything except flashcards and quizzes |
+| **Anki** | Flashcards and quizzes, as a text file to open in Anki with File, Import |
+| **Spreadsheet (CSV)** | Flashcards and quizzes, for Excel, Google Sheets or Quizlet |
+| **JSON** | Developers. Not for clean text |
 
 ---
 
 ## The app
 
-- **New** — add files, folders or links, choose what to make, and see the expected cost before you start. Jobs expected to cost $1 or more ask first.
-- **Library** — every finished run, saved on this computer. Reopen, search, rename, export or delete it; deleted runs stay in Cipher's trash for 30 days.
-- **Datasets** — check AI training data pair by pair, next to the passage it came from with the quote highlighted. Edit, delete (with undo), mark as checked, combine datasets, and import ZIPs exported earlier. Works from the keyboard: `J`/`K` to move, `C` to check, `E` to edit, `Delete` to delete, `/` to search.
-- **Settings** — defaults for new jobs, the model in use, where your library is stored and what Claude has charged so far.
+- **New**: add files, folders or links, choose what to make, and see the expected cost before you start. Jobs expected to cost $1 or more ask first.
+- **Library**: every finished result, saved on this computer. Reopen, search, rename, download or delete it; deleted results stay in Cipher's trash for 30 days.
+- **Settings**: what new jobs start with, the model in use, where your library is stored and what Claude has charged so far.
 
 ---
 
@@ -31,7 +49,7 @@ It isn't a plain file converter — the model reads and interprets the document,
 
 | Input | How Cipher reads it |
 |-------|---------------------|
-| **PDF** | The text is extracted locally, for free. Scanned PDFs (pages that are only pictures) are read by Claude instead, ten pages at a time. |
+| **PDF** | The text is extracted locally, for free, with its paragraphs and headings kept apart. Menus and footers of saved Wikipedia pages are left out. Scanned PDFs (pages that are only pictures) are read by Claude instead, ten pages at a time. |
 | **Word** (`.docx`) | Text extracted locally |
 | **PowerPoint** (`.pptx`) | Slide text and speaker notes, in presentation order |
 | **Excel** (`.xlsx`) | Every sheet as a table (up to 5,000 rows per workbook) |
@@ -42,48 +60,23 @@ It isn't a plain file converter — the model reads and interprets the document,
 
 Everything except scanned PDFs and images is read on your computer at no cost. Reading with Claude costs roughly $0.001 per page or image.
 
-For PDFs where the figures matter, turn on **Read images, charts and tables inside PDFs**: every page is then sent to Claude, which transcribes the text and describes each chart, figure and table. It is off by default.
+For PDFs where the figures matter, turn on **Read images, charts and tables in PDFs**: every page is then sent to Claude, which transcribes the text and describes each chart, figure and table. It is off by default.
 
 ### Many files at once
 
-Drop several files or a whole folder (subfolders included, up to 500 files per folder), add links, and press **Process**. Cipher works through them one by one:
+Drop several files or a whole folder (subfolders included, up to 500 files per folder), and add links. Cipher works through them one by one:
 
-- With the four document modes, each document gets its own result, and the ZIP holds one folder per document (`output.json` + `training.jsonl`) and a `batch_summary.json`.
-- With AI training data, the documents are merged straight into one combined dataset (see [Combining datasets](#combining-datasets)).
+- Each document gets its own result. Download one of them, or all of them together in a ZIP.
 - A file that can't be read is listed with the reason, and the rest carry on. Only a problem that would stop every file — a rejected API key, no credit left, no internet — ends the batch early.
-- **Stop** ends a run early and keeps the finished parts. A document Claude is still reading isn't kept.
+- **Stop** ends a run early and keeps the finished files, and the finished parts of a long document. The same goes for running out of credit or losing the connection. The result says what is missing. Scans that are still being read are only kept for clean text.
 
 Long documents are read in full: they're split into parts and the results merged. If a part can't be read, the rest is kept and the result says what's missing.
 
 ---
 
-## Output modes
+## Datasets for training AI (on hold)
 
-| Mode | What it produces | Best for |
-|------|------------------|----------|
-| **Knowledge Base** | Main topic, summary, key facts with the sentences that state them, key concepts, people, places and names, connections to related fields, and questions the document leaves open | Feeding a personal AI model or knowledge/RAG system |
-| **Student Summary** | Title, difficulty level, one-liner, short summary, why it matters, an everyday comparison, key points, common mix-ups, and plain-language definitions of key terms | Turning dense material into beginner-friendly study notes |
-| **Academic Research** | Title, authors and year, hypothesis, research type, methodology, sample & data, findings, main results with the sentences that report them, implications, key figures & statistics, citations, limitations, and suggested future research | Analyzing research papers (rejects non-academic documents) |
-| **Analytics** | Headline finding, document type and period, key metrics with values, changes & context, trends, patterns, anomalies, data sources, insights, and visualizable datasets | Financial reports, business reports, market analysis (rejects documents with no meaningful data) |
-| **AI training data** | Up to six fact-checked instruction–response pairs for every ~2,000-token chunk of the whole document, in several training formats, plus search-ready text chunks | Fine-tuning a model on a document's knowledge, or building a retrieval corpus |
-
-Quotes in Knowledge Base and Academic Research are checked word for word against the document, and a quote that isn't there is left out. Analytics removes every statement with a number the document doesn't contain, such as a total Claude added up itself; key facts, key results and key figures get the same check. The result says how many were removed.
-
-Each schema is **fixed** — the same fields appear on every run, so the output is safe to consume programmatically.
-
----
-
-## Training data pipeline
-
-Downloads from the four structured modes include a `training.jsonl` file alongside `output.json`.
-
-The JSONL entry is formatted in **Alpaca format** (`instruction`, `input`, `output`) and is directly usable for fine-tuning a language model without any extra processing. This makes Cipher not just a document reader, but a pipeline for building structured training and retrieval data from your own document library.
-
-```
-output.zip
-├── output.json      # structured extraction for the chosen mode
-└── training.jsonl   # Alpaca-format entry, ready for fine-tuning
-```
+Cipher can also turn documents into datasets for fine-tuning a language model. **This is switched off for new jobs**, because Anthropic's [Usage Policy](https://www.anthropic.com/legal/aup) doesn't allow training AI models on Claude's output without its permission. Datasets made earlier still open, and can be edited, combined and exported. To switch it back on, set `TRAINING_DATA` to `true` in `src/lib/format.ts`. What follows describes how it works.
 
 ### AI training data
 
@@ -105,13 +98,15 @@ A manual, a contract and a price list should not be turned into the same kind of
 
 By default Cipher chooses for you: Claude decides what the document is, and passages that are clearly a table or code get their own recipe. You can also pick one for the whole job. Every pair is labelled with its `kind` and `type`, and when a dataset mixes kinds, the ZIP also has one file per kind so you can train on one skill at a time.
 
-Cipher asks for up to six pairs per chunk, and somewhat fewer for short ones. **Make more pairs** (optional, about 70% more cost) raises that to twelve.
+Cipher asks for up to six pairs per chunk, and somewhat fewer for short ones. Parts that are only a list of references are skipped. **Make more questions** (optional, about 70% more cost) raises that to twelve.
 
 Every pair is checked before it is kept:
 
 - **Quote check** (free) — Claude must copy, word for word, the sentence or sentences each answer is based on. Cipher looks for that quote in the chunk and drops the pair if it isn't there, which catches made-up answers.
 - **Number check** (free) — an answer with a number that is in neither its chunk nor its question is dropped. Whole numbers up to 20 are let through, because they are often written as words. Conversations get the same check.
+- **Wording check** (free) — an answer that talks about "the passage" is dropped, because nobody who reads the dataset can see it.
 - **Double-check** (optional, about 60% more cost) — a second Claude call reviews every pair against its chunk and removes answers with unsupported claims, questions that don't make sense on their own, and weak pairs (a score below 3 out of 5). It also removes conversations the chunk doesn't support, reworded questions the answer doesn't fit, and "flawed" answers that are actually right.
+  If the double-check fails, Cipher tries once more, then says which part to read yourself and why.
 - **Duplicates** within the document are removed.
 - **You** can then go through the pairs in the app. Pairs edited or checked by a person are marked as such in `pairs.jsonl` and the dataset card.
 
@@ -169,14 +164,14 @@ A combined ZIP can itself be combined again, so you can keep adding documents to
 
 - **Electron** — runs locally as a native desktop app, no browser required
 - **React + TypeScript** — frontend UI
-- **Claude Haiku 5.5 (Anthropic)** — document understanding and extraction, and reading scanned pages and images
-- **pdf-parse, pdf-lib, mammoth, html-to-text, JSZip** — reading files locally and writing the ZIPs
+- **Claude Haiku 5.5 (Anthropic)** — understanding documents, and reading scanned pages and images
+- **pdf-parse, pdf-lib, mammoth, html-to-text, JSZip** — reading files locally and writing Word files and ZIPs
 
 ---
 
 ## Getting started
 
-> Requires [Node.js](https://nodejs.org/) and an [Anthropic API key](https://platform.claude.com/) with some prepaid credit.
+> Requires [Node.js](https://nodejs.org/) and an [Anthropic API key](https://platform.claude.com/) with some prepaid credit. Clean text works without a key.
 
 ```bash
 # 1. Clone the repo
@@ -196,7 +191,7 @@ npm run dev
 
 Your API key lives only in `.env`, which is excluded from version control via `.gitignore`. Never commit your key.
 
-Cipher uses Claude Haiku 5.5 (`claude-haiku-5-5`): $0.10 per million input tokens and $0.50 per million output tokens for requests of up to 100,000 tokens, which works out to less than a cent for most documents in the structured modes (see [AI training data](#ai-training-data) for dataset costs). To use a different model, add a line like `CLAUDE_MODEL=claude-sonnet-5` to `.env`.
+Cipher uses Claude Haiku 5.5 (`claude-haiku-5-5`): $0.10 per million input tokens and $0.50 per million output tokens for requests of up to 100,000 tokens, which works out to less than a cent for most documents. To use a different model, add a line like `CLAUDE_MODEL=claude-sonnet-5` to `.env`.
 
 API usage is paid from prepaid credit. To cap what you can spend, set a monthly spend limit in the [Claude Console](https://platform.claude.com/settings/billing) under Settings → Billing.
 
@@ -206,20 +201,16 @@ API usage is paid from prepaid credit. To cap what you can spend, set a monthly 
 
 Cipher is being built local-first, then expanded outward.
 
-- [x] Core pipeline — file in, structured JSON out
-- [x] Four output modes (Knowledge Base, Student Summary, Academic Research, Analytics)
-- [x] Alpaca-format training data export
-- [x] Convert to AI Data — whole-document fine-tuning datasets (Alpaca + chat JSONL)
-- [x] Quote-checked and double-checked pairs, preference and multi-turn formats, contextual retrieval chunks, Hugging Face dataset cards
-- [x] Combine datasets — merge, deduplicate and split into train/validation
-- [x] More inputs — PowerPoint, Excel, EPUB, text, HTML, web links, images and scanned PDFs
-- [x] Batch processing — multiple documents or whole folders at once
-- [x] Seven training data recipes, chosen by kind of content, and evidence in the document modes
-- [x] Library, dataset editor, cost estimates and a redesigned interface
-- [ ] Custom output mode — user-defined schemas
-- [ ] **Cipher (Web)** — a planned hosted SaaS version of the same engine, with accounts and a bring-your-own-key / credit model, built for researchers, students, and developers
-
-The current desktop tool also doubles as the data pipeline for a long-term personal AI/knowledge project — Knowledge Base output feeds retrieval, and the training export feeds fine-tuning.
+- [x] Reading PDF, Word, PowerPoint, Excel, EPUB, text, HTML, web links, images and scans
+- [x] Summaries, explanations, key facts and numbers, with quotes and numbers checked against the document
+- [x] Many documents or whole folders at once
+- [x] Library, cost estimates and a redesigned interface
+- [x] Flashcards and quizzes
+- [x] Downloads as Word, PDF, Markdown, Anki and CSV
+- [x] Free conversion to clean text
+- [x] Datasets for training AI (on hold, see above)
+- [ ] Results in another language than the document's
+- [ ] **Cipher on the web**, with accounts
 
 ---
 

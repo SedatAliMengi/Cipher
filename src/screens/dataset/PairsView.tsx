@@ -145,7 +145,7 @@ export default function PairsView({ runId, active, rows, chunks, edit }: Props) 
     if (editing && ids.includes(editing.id)) setEditing(runId, null)
     edit({ remove: ids })
     setPicked(new Set())
-    toast(pairs.length === 1 ? 'Deleted 1 pair' : `Deleted ${plural(pairs.length, 'pair')}`, {
+    toast(pairs.length === 1 ? 'Deleted 1 question' : `Deleted ${plural(pairs.length, 'question')}`, {
       label: 'Undo',
       run: () => {
         edit({ restore: pairs })
@@ -156,7 +156,7 @@ export default function PairsView({ runId, active, rows, chunks, edit }: Props) 
 
   function checkPicked() {
     edit({ update: pickedRows.filter((row) => !row.pair.checked).map((row) => ({ ...row.pair, checked: true })) })
-    toast(`Marked ${plural(pickedRows.length, 'pair')} as checked`)
+    toast(`Marked ${plural(pickedRows.length, 'question')} as checked`)
     setPicked(new Set())
   }
 
@@ -192,7 +192,7 @@ export default function PairsView({ runId, active, rows, chunks, edit }: Props) 
 
   return (
     <div className="ds-panes">
-      <section className="ds-side" aria-label="Pairs">
+      <section className="ds-side" aria-label="Questions">
         <div className="ds-filters">
           <div
             ref={searchBox}
@@ -204,7 +204,7 @@ export default function PairsView({ runId, active, rows, chunks, edit }: Props) 
               ;(e.target as HTMLElement).blur()
             }}
           >
-            <SearchInput value={query} onChange={setQuery} placeholder="Search pairs and quotes" />
+            <SearchInput value={query} onChange={setQuery} placeholder="Search" />
           </div>
           {sources.length > 1 && (
             <select className="input ds-source" aria-label="Source" value={onlySource} onChange={(e) => setSource(e.target.value)}>
@@ -236,7 +236,7 @@ export default function PairsView({ runId, active, rows, chunks, edit }: Props) 
         <div className="ds-count">
           <input
             type="checkbox"
-            aria-label="Select all shown pairs"
+            aria-label="Select all shown questions"
             checked={shown.length > 0 && pickedRows.length === shown.length}
             disabled={!shown.length}
             ref={(el) => {
@@ -255,12 +255,12 @@ export default function PairsView({ runId, active, rows, chunks, edit }: Props) 
               </IconButton>
             </>
           ) : (
-            <span role="status">{shown.length === rows.length ? plural(rows.length, 'pair') : `${shown.length.toLocaleString('en-US')} of ${plural(rows.length, 'pair')}`}</span>
+            <span role="status">{shown.length === rows.length ? plural(rows.length, 'question') : `${shown.length.toLocaleString('en-US')} of ${plural(rows.length, 'question')}`}</span>
           )}
         </div>
 
         {shown.length > 0 && (
-          <VirtualList label="Pairs" count={shown.length} rowHeight={80} current={index}>
+          <VirtualList label="Questions" count={shown.length} rowHeight={80} current={index}>
             {(i, tabStop) => {
               const { pair, split } = shown[i]
               return (
@@ -279,8 +279,7 @@ export default function PairsView({ runId, active, rows, chunks, edit }: Props) 
                       {pair.checked && <span className="visually-hidden">Checked. </span>}
                       {sources.length > 1 && <span className="ds-row-source">{pair.source}</span>}
                       {pair.type && <span>{PAIR_TYPES[pair.type]}</span>}
-                      <span>Chunk {pair.chunk}</span>
-                      {split === 'validation' && <span>Validation</span>}
+                      {split === 'validation' && <span>For testing</span>}
                       {pair.edited && <span>Edited</span>}
                     </span>
                   </button>
@@ -291,7 +290,7 @@ export default function PairsView({ runId, active, rows, chunks, edit }: Props) 
         )}
         {shown.length === 0 && (
           <div className="ds-none">
-            <p>{rows.length ? 'No pairs match these filters.' : 'This dataset has no pairs left.'}</p>
+            <p>{rows.length ? 'No questions match these filters.' : 'This dataset has no questions left.'}</p>
             {rows.length > 0 && (
               <Button
                 small
@@ -302,7 +301,7 @@ export default function PairsView({ runId, active, rows, chunks, edit }: Props) 
                   setType('')
                 }}
               >
-                Show all pairs
+                Show all questions
               </Button>
             )}
           </div>

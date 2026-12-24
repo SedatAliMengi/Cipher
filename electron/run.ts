@@ -1,8 +1,9 @@
 import path from 'path'
 import { generateAiData, type AiDataResult } from './aiData'
+import { readCleanText } from './cleanText'
 import { createClient, describeClaudeError, isAccountLevelError, isOutage, type ClaudeClient } from './claude'
 import { combineResults, type CombinedResult } from './combine'
-import { extractSource, type Extracted } from './extract'
+import { extractSource } from './extract'
 import { StoppedError, type Hooks } from './jobs'
 import { runMode } from './modes'
 import type { BatchItem, BatchResult, DocumentData, DocumentMode, FileNote, Mode, ProcessOptions, SourceRef } from './types'
@@ -34,13 +35,17 @@ export class RunError extends Error {
   }
 }
 
-export async function runSources({ apiKey, ...input }: RunInput & { apiKey: string }, hooks: Hooks): Promise<RunOutput> {
+// Clean text also works without an API key, as long as no page or image has to be read by Claude
+export async function runSources({ apiKey, ...input }: RunInput & { apiKey?: string }, hooks: Hooks): Promise<RunOutput> {
   const client = createClient(apiKey, hooks.shouldStop)
+  // Nothing sent costs nothing, whatever the model
+  const cost = () => (client.usage.requests.length ? client.usage.costUsd(input.model) : 0)
   try {
+    if (!apiKey && input.mode !== 'plain-text') throw new Error('Claude API key not set. Add CLAUDE_API_KEY to the .env file and restart Cipher.')
     const outcome = input.sources.length === 1 ? await runOne(client, input, hooks) : await runMany(client, input, hooks)
-    return { ...outcome, sources: input.sources.map((s) => s.name), costUsd: client.usage.costUsd(input.model) }
+    return { ...outcome, sources: input.sources.map((s) => s.name), costUsd: cost() }
   } catch (err) {
-    const costUsd = client.usage.costUsd(input.model)
+    const costUsd = cost()
     const stoppedHalfway = err instanceof StoppedError && client.usage.requests.length > 0
     const message = stoppedHalfway ? "Stopped while reading the document, so there's nothing to save yet." : describeClaudeError(err)
     throw new RunError(costUsd ? `${message} This attempt cost ${costUsd < 0.01 ? 'less than $0.01' : `about $${costUsd.toFixed(2)}`}.` : message, costUsd)
@@ -48,17 +53,14 @@ export async function runSources({ apiKey, ...input }: RunInput & { apiKey: stri
 }
 
 async function runOne(client: ClaudeClient, { model, sources: [source], mode, options }: RunInput, hooks: Hooks): Promise<Outcome> {
-  const { text, method, gap } = await readSource(client, model, source, options, hooks)
-  const shared = { sourceText: text, note: `Read as: ${method}` }
   if (mode === 'ai-data') {
-    const data = withGap(await generateAiData({ client, model, source: source.name, text, options }, hooks), gap)
+    const { data, text, method } = await makeDataset(client, model, source, options, hooks)
     // Without a title from Claude, the overview falls back to the file's name
     const title = data.overview.title === source.name ? displayName(source) : data.overview.title
-    return { ...shared, kind: 'ai-data', mode, data, title, pairs: data.pairs.length }
+    return { kind: 'ai-data', mode, data, title, pairs: data.pairs.length, sourceText: text, note: `Read as: ${method}` }
   }
-  const { data, gap: modeGap } = await runMode(client, model, mode, text, hooks)
-  if (gap || modeGap) shared.note += `. ${sentences(gap, modeGap)}`
-  return { ...shared, kind: 'document', mode, data, title: documentTitle(data) || displayName(source) }
+  const { data, text, method } = await convertDocument(client, model, mode, source, options, hooks)
+  return { kind: 'document', mode, data, title: documentTitle(data) || displayName(source), sourceText: text, note: `Read as: ${method}` }
 }
 
 async function runMany(client: ClaudeClient, { model, sources, mode, options }: RunInput, hooks: Hooks): Promise<Outcome> {
@@ -71,21 +73,18 @@ async function runMany(client: ClaudeClient, { model, sources, mode, options }: 
     if (hooks.shouldStop()) break
     const fileHooks: Hooks = {
       ...hooks,
-      onProgress: (label, done, total) => hooks.onProgress(`File ${i + 1} of ${sources.length}, ${source.name}: ${label}`, done, total),
+      onProgress: (label, done, total) => hooks.onProgress(`File ${i + 1} of ${sources.length}, ${source.name}: ${label}`, i + done / (total || 1), sources.length),
     }
     try {
-      const { text, method, gap } = await readSource(client, model, source, options, fileHooks)
-      if (mode === 'ai-data') results.push(withGap(await generateAiData({ client, model, source: source.name, text, options }, fileHooks), gap))
-      else {
-        const { data, gap: modeGap } = await runMode(client, model, mode, text, fileHooks)
-        items.push({ name: source.name, method: gap || modeGap ? `${method}. ${sentences(gap, modeGap)}` : method, text, data })
-      }
+      if (mode === 'ai-data') results.push((await makeDataset(client, model, source, options, fileHooks)).data)
+      else items.push({ name: source.name, ...(await convertDocument(client, model, mode, source, options, fileHooks)) })
       finished.push(source)
     } catch (err) {
       if (err instanceof StoppedError) break
       failures.push({ file: source.name, reason: describeClaudeError(err) })
-      // A bad key, an empty balance or Claude being down would fail every remaining file the same way
-      if (isAccountLevelError(err) || isOutage(err)) break
+      // A bad key, an empty balance or Claude being down would fail every remaining file the same way.
+      // Most files don't need Claude for clean text, so those go on.
+      if (mode !== 'plain-text' && (isAccountLevelError(err) || isOutage(err))) break
     }
   }
 
@@ -96,7 +95,7 @@ async function runMany(client: ClaudeClient, { model, sources, mode, options }: 
   if (!finished.length) throw new Error(failures[0] ? `No file could be processed. ${failures[0].file}: ${failures[0].reason}` : 'Nothing was processed.')
 
   const others = finished.length - 1
-  const shared = { title: displayName(finished[0]) + (others ? ` and ${others} more` : ''), sourceText: '', failed: failures.length }
+  const shared = { title: displayName(finished[0]) + (others ? ` and ${others} more` : ''), sourceText: '', failed: failures.length, ...(notReached.length && { skipped: notReached.length }) }
   if (mode === 'ai-data') {
     const data = combineResults(results, failures)
     return { ...shared, kind: 'combined', mode, data, pairs: data.stats.pairs }
@@ -104,10 +103,31 @@ async function runMany(client: ClaudeClient, { model, sources, mode, options }: 
   return { ...shared, kind: 'batch', mode, data: { mode, items, failures } }
 }
 
-async function readSource(client: ClaudeClient, model: string, source: SourceRef, options: ProcessOptions, hooks: Hooks): Promise<Extracted> {
-  const extracted = await extractSource(source, { ...hooks, client, model, readVisuals: options.readVisuals })
+async function makeDataset(client: ClaudeClient, model: string, source: SourceRef, options: ProcessOptions, hooks: Hooks) {
+  const { text, method, gap, next } = await readSource(client, model, source, options, hooks)
+  return { data: withGap(await generateAiData({ client, model, source: source.name, text, options }, next), gap), text, method }
+}
+
+// One document in one of the document modes; `method` also says what is missing
+async function convertDocument(client: ClaudeClient, model: string, mode: DocumentMode, source: SourceRef, options: ProcessOptions, hooks: Hooks): Promise<Omit<BatchItem, 'name'>> {
+  if (mode === 'plain-text') {
+    const { data, method, gap } = await readCleanText(source, { ...hooks, client, model, readVisuals: options.readVisuals, keepsPartial: true })
+    if (!data.words) throw new Error(`No text could be found in ${source.name}.`)
+    // The result is the text, so it isn't stored a second time
+    return { data: { ...data, title: data.title || displayName(source) }, text: '', method: sentences(gap ? `${method}.` : method, gap) }
+  }
+  const { text, method, gap, next } = await readSource(client, model, source, options, hooks)
+  const { data, gap: modeGap } = await runMode(client, model, mode, text, options, next)
+  return { data, text, method: sentences(gap || modeGap ? `${method}.` : method, gap, modeGap) }
+}
+
+// `next` are the hooks for the work that follows. When Claude read the pages, that was the first half of the progress.
+async function readSource(client: ClaudeClient, model: string, source: SourceRef, options: ProcessOptions, hooks: Hooks) {
+  const sent = client.usage.requests.length
+  const half = (start: number): Hooks => ({ ...hooks, onProgress: (label, done, total) => hooks.onProgress(label, start + done / (total || 1) / 2, 1) })
+  const extracted = await extractSource(source, { ...half(0), client, model, readVisuals: options.readVisuals })
   if (!extracted.text.trim()) throw new Error(`No text could be found in ${source.name}.`)
-  return extracted
+  return { ...extracted, next: client.usage.requests.length > sent ? half(0.5) : hooks }
 }
 
 const sentences = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(' ')

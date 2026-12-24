@@ -168,6 +168,7 @@ ${bullets(Object.entries(recipe.types).map(([type, what]) => `${type}: ${what}`)
 ${bullets([
   'The instruction makes sense on its own to someone who has never seen the passage. Never refer to "the passage", "the text", "the document" or "this section": name the actual subject, and give the background needed to understand the question.',
   'The output answers the instruction completely, and says nothing the passage does not. If the passage does not fully answer a question, do not ask it.',
+  'The output never mentions "the passage", "the text" or "the article" either, because its reader has none of them. Never write "the passage suggests": state the point itself, or name who says so ("researchers think").',
   'Add nothing you know from elsewhere, even when you recognize the topic: no places, names, dates or causes the passage leaves out.',
   'The instruction assumes nothing false. Who it is about, and in which situation, matches exactly who and what the passage talks about.',
   'Say everything once: never give the answer and then repeat it in other words.',

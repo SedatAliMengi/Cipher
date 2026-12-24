@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
 import { CloseIcon, SearchIcon, WarningIcon } from './icons'
+import { useSlidingMark } from './motion'
 
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'quiet' | 'danger'; small?: boolean }
 
@@ -24,10 +25,13 @@ export function Checkbox({ checked, onChange, hint, disabled, children }: { chec
 }
 
 export function Segmented<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: { value: T; label: ReactNode }[]; onChange: (value: T) => void }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useSlidingMark(ref, '[aria-pressed="true"]', value)
   return (
-    <div className="segmented" role="group" aria-label={label}>
+    <div ref={ref} className="segmented" role="group" aria-label={label}>
       {options.map((o) => (
         <button key={o.value} type="button" className="segment" aria-pressed={o.value === value} onClick={() => onChange(o.value)}>
+          <span className="mark" />
           {o.label}
         </button>
       ))}
@@ -54,10 +58,10 @@ export function Notice({ tone = 'warning', children }: { tone?: 'warning' | 'err
 }
 
 export function ProgressBar({ done, total, label }: { done: number; total: number; label: string }) {
-  const percent = total ? Math.round((done / total) * 100) : 0
+  const percent = total ? Math.min(100, Math.round((done / total) * 100)) : 0
   return (
     <div className="progress-track" role="progressbar" aria-label={label} aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
-      <div className="progress-fill" style={{ width: `${percent}%` }} />
+      <div className="progress-fill" style={{ transform: `scaleX(${percent / 100})` }} />
     </div>
   )
 }
@@ -99,7 +103,7 @@ export function Dialog({ title, onClose, children }: { title: string; onClose: (
   )
 }
 
-type Toast = { id: number; message: string; action?: { label: string; run: () => void } }
+type Toast = { id: number; message: string; action?: { label: string; run: () => void }; leaving?: boolean }
 const ToastContext = createContext<(message: string, action?: Toast['action']) => void>(() => {})
 
 // toast('Dataset deleted', { label: 'Undo', run: … })
@@ -108,7 +112,11 @@ export const useToast = () => useContext(ToastContext)
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([])
   const nextId = useRef(1)
-  const dismiss = useCallback((id: number) => setToasts((current) => current.filter((t) => t.id !== id)), [])
+  const dismiss = useCallback((id: number) => {
+    setToasts((current) => current.map((t) => (t.id === id ? { ...t, leaving: true } : t)))
+    // As long as .toast-leaving takes
+    setTimeout(() => setToasts((current) => current.filter((t) => t.id !== id)), 160)
+  }, [])
   const show = useCallback(
     (message: string, action?: Toast['action']) => {
       const id = nextId.current++
@@ -123,7 +131,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       <div className="toasts" role="status">
         {toasts.map((t) => (
-          <div key={t.id} className="toast">
+          <div key={t.id} className={t.leaving ? 'toast toast-leaving' : 'toast'}>
             <span>{t.message}</span>
             {t.action && (
               <Button

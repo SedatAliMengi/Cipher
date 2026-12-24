@@ -28,6 +28,18 @@
   min-width: 0;
 }
 
+.ds-name {
+  min-width: 0;
+  isolation: isolate;
+}
+
+.ds-name .stroke {
+  position: relative;
+  z-index: -1;
+  height: 6px;
+  margin-top: -5px;
+}
+
 .ds-title h1 {
   overflow: hidden;
   font-size: 1.375rem;
@@ -55,6 +67,19 @@
   font-size: var(--t-small);
   overflow-wrap: anywhere;
   text-wrap: pretty;
+}
+
+.ds-facts summary,
+.ds-extras summary {
+  width: fit-content;
+  color: var(--text-3);
+  font-size: var(--t-small);
+  cursor: pointer;
+}
+
+.ds-facts summary:hover,
+.ds-extras summary:hover {
+  color: var(--text);
 }
 
 .ds-problems {
@@ -372,8 +397,12 @@
   white-space: pre-line;
 }
 
+.ds-extras {
+  margin-top: var(--s6);
+}
+
 .ds-extra {
-  margin-top: var(--s5);
+  margin-top: var(--s4);
   color: var(--text-2);
 }
 
@@ -428,6 +457,10 @@
   overflow-y: auto;
 }
 
+.ds-passage-head h3 {
+  font-size: var(--t-small);
+}
+
 .ds-passage-from {
   display: flex;
   gap: var(--s2);
@@ -458,8 +491,28 @@
   max-width: 68ch;
 }
 
-.ds-passage-text p + p {
+.ds-passage-text p + p:not(.ds-passage-title, .ds-passage-title + p) {
   margin-top: 0.9em;
+}
+
+.ds-passage-text .ds-passage-title {
+  margin-top: 1.6em;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ds-passage-text .ds-passage-title:first-child {
+  margin-top: 0;
+}
+
+.ds-passage-title + p {
+  margin-top: 0.3em;
+}
+
+.ds-passage-text sup {
+  color: var(--text-3);
+  font-size: 0.65em;
+  line-height: 0;
 }
 
 .ds-keep-lines {

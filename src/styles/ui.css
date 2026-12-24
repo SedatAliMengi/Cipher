@@ -13,7 +13,14 @@
   font-weight: 550;
   white-space: nowrap;
   cursor: pointer;
-  transition: background var(--quick), border-color var(--quick), color var(--quick);
+  transition: background var(--quick), border-color var(--quick), color var(--quick), transform var(--quick);
+}
+
+/* Down at once, back up with the transition */
+.button:active:not(:disabled),
+.icon-button:active:not(:disabled) {
+  transform: scale(0.95);
+  transition-duration: 40ms;
 }
 
 .button:hover:not(:disabled) {
@@ -71,7 +78,7 @@
   background: none;
   color: var(--text-3);
   cursor: pointer;
-  transition: background var(--quick), color var(--quick);
+  transition: background var(--quick), color var(--quick), transform var(--quick);
 }
 
 .icon-button:hover:not(:disabled) {
@@ -145,10 +152,45 @@
 }
 
 .checkbox input {
-  width: 17px;
-  height: 17px;
-  margin: 3px 0 0;
-  accent-color: var(--violet);
+  appearance: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  border: 1.5px solid var(--text-3);
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background var(--quick), border-color var(--quick), transform var(--quick);
+}
+
+.checkbox input:active:not(:disabled) {
+  transform: scale(0.88);
+}
+
+.checkbox input:checked {
+  border-color: var(--violet);
+  background: var(--violet);
+}
+
+/* The tick */
+.checkbox input::before {
+  content: '';
+  width: 12px;
+  height: 12px;
+  background: var(--on-violet);
+  clip-path: polygon(12% 48%, 0 62%, 38% 98%, 100% 20%, 86% 8%, 37% 70%);
+  transform: scale(0);
+}
+
+.checkbox input:checked::before {
+  transform: scale(1);
+  transition: transform var(--spring);
+}
+
+.checkbox:has(:disabled) {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .checkbox-hint {
@@ -166,6 +208,8 @@
 }
 
 .segment {
+  position: relative;
+  isolation: isolate;
   min-height: 30px;
   padding: 0 12px;
   border: 0;
@@ -176,15 +220,20 @@
   font-weight: 550;
   white-space: nowrap;
   cursor: pointer;
+  transition: color var(--quick);
 }
 
-.segment:hover {
-  color: var(--text);
-}
-
+.segment:hover,
 .segment[aria-pressed='true'] {
-  background: var(--hover);
   color: var(--text);
+}
+
+.segment .mark {
+  background: var(--line);
+}
+
+.segment[aria-pressed='true'] .mark {
+  opacity: 1;
 }
 
 .notice {
@@ -222,9 +271,9 @@
 
 .progress-fill {
   height: 100%;
-  border-radius: inherit;
-  background: var(--violet);
-  transition: width 300ms ease-out;
+  background: var(--ink, var(--violet));
+  transform-origin: left;
+  transition: transform 600ms var(--ease-out);
 }
 
 .empty {
@@ -255,10 +304,25 @@
   background: var(--raised);
   color: var(--text);
   box-shadow: var(--shadow-float);
+  animation: dialog-in 200ms var(--ease-out);
 }
 
 .dialog::backdrop {
   background: rgba(9, 7, 17, 0.66);
+  animation: fade-in 200ms;
+}
+
+@keyframes dialog-in {
+  from {
+    transform: translateY(14px) scale(0.98);
+    opacity: 0;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
 }
 
 .dialog h2 {
@@ -283,6 +347,11 @@
   justify-items: end;
 }
 
+/* Never over the start button of the New screen */
+body:has(.new-bar) .toasts {
+  bottom: 112px;
+}
+
 .toast {
   display: flex;
   align-items: center;
@@ -294,12 +363,101 @@
   background: var(--hover);
   box-shadow: var(--shadow-float);
   overflow-wrap: anywhere;
-  animation: toast-in 180ms ease-out;
+  animation: toast-in var(--spring);
+}
+
+.toast-leaving {
+  opacity: 0;
+  transform: translateX(16px);
+  transition: opacity 140ms, transform 140ms;
 }
 
 @keyframes toast-in {
   from {
-    transform: translateY(8px);
+    transform: translateY(24px);
     opacity: 0;
   }
+}
+
+/* --- A menu that opens from a button (DownloadMenu) --- */
+
+.menu {
+  position: fixed;
+  inset: auto;
+  top: calc(anchor(bottom) + 6px);
+  right: anchor(right);
+  width: 272px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  margin: 0;
+  padding: 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: var(--shadow-float);
+  opacity: 0;
+  transform: translateY(-6px);
+  transition: opacity var(--quick), transform var(--quick), display 140ms allow-discrete, overlay 140ms allow-discrete;
+}
+
+.menu:popover-open {
+  opacity: 1;
+  transform: none;
+}
+
+@starting-style {
+  .menu:popover-open {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
+/* DownloadMenu picks these. `position-try-fallbacks` would do it alone, but in Chromium 128 it freezes the window on a resize. */
+.menu[data-side='above'] {
+  top: auto;
+  bottom: calc(anchor(top) + 6px);
+}
+
+.menu[data-side='edge'] {
+  top: auto;
+  bottom: 8px;
+}
+
+.menu[data-align='left'] {
+  right: auto;
+  left: anchor(left);
+}
+
+.menu-note {
+  padding: 6px 10px 8px;
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+.menu-item {
+  display: grid;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+
+.menu-item:hover,
+.menu-item:focus-visible {
+  background: var(--hover);
+}
+
+.menu-item:focus-visible {
+  outline-offset: -2px;
+}
+
+.menu-hint {
+  color: var(--text-3);
+  font-size: var(--t-small);
+  font-weight: 400;
 }

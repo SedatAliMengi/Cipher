@@ -6,7 +6,8 @@ export type JsonSchema = { [key: string]: unknown }
 // Plain text, or blocks that can mix text with PDFs and images
 export type Content = string | Anthropic.ContentBlockParam[]
 // A client for one run, which keeps count of what its replies cost and sends nothing more after Stop
-export type ClaudeClient = Anthropic & { usage: UsageTracker; shouldStop: () => boolean }
+// or after an error that every other request would run into as well (`ended`)
+export type ClaudeClient = Anthropic & { usage: UsageTracker; shouldStop: () => boolean; ended?: unknown }
 
 // A busy Claude can hold a request open for a long time; give up when nothing has come in for 2 minutes
 const STALL_TIMEOUT_MS = 120_000
@@ -22,6 +23,8 @@ const JSON_ATTEMPTS = 3
 
 class RefusalError extends Error {}
 class CutOffError extends Error {}
+// Clean text only finds out along the way whether it needs Claude
+class MissingKeyError extends Error {}
 // A verdict on the whole document, so reading the rest of it makes no sense
 export class WholeDocumentError extends Error {}
 
@@ -32,9 +35,9 @@ class BrokenOffError extends Error {
 }
 
 // The SDK retries rate limits, overloads and network errors by itself, with backoff.
-// authToken: null stops it from also picking up an ANTHROPIC_AUTH_TOKEN set elsewhere on the machine.
-export function createClient(apiKey: string, shouldStop = () => false): ClaudeClient {
-  return Object.assign(new Anthropic({ apiKey, authToken: null, maxRetries: 4, timeout: STALL_TIMEOUT_MS }), { usage: new UsageTracker(), shouldStop })
+// null stops it from picking up an ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN set elsewhere on the machine.
+export function createClient(apiKey: string | undefined, shouldStop = () => false): ClaudeClient {
+  return Object.assign(new Anthropic({ apiKey: apiKey || null, authToken: null, maxRetries: 4, timeout: STALL_TIMEOUT_MS }), { usage: new UsageTracker(), shouldStop })
 }
 
 // Sends one prompt and returns the parsed JSON reply. With a schema, Claude is forced to match it exactly.
@@ -54,6 +57,7 @@ export async function askForText(client: ClaudeClient, model: string, content: C
 }
 
 async function ask(client: ClaudeClient, model: string, content: Content, schema?: JsonSchema): Promise<string> {
+  if (!client.apiKey) throw new MissingKeyError("Claude has to read this file's pages, but the API key isn't set. Add CLAUDE_API_KEY to the .env file and restart Cipher.")
   const response = await send(client, {
     model,
     max_tokens: MAX_REPLY_TOKENS,
@@ -90,13 +94,14 @@ async function send(client: ClaudeClient, params: Anthropic.MessageStreamParams)
 // Streams one reply, so that a long one can take its time as long as text keeps coming in
 async function receive(client: ClaudeClient, params: Anthropic.MessageStreamParams): Promise<Anthropic.Message> {
   // Why the request was ended from this side; the SDK would report it as something else
-  let ended: Error | undefined
+  let ended: unknown
   let connected = false
   let usage: Anthropic.Usage | undefined
   let timer: NodeJS.Timeout | undefined
 
   // Runs for every attempt the SDK makes: none after Stop, and none after one that got no answer
   const watchAttempts: Middleware = async (request, next) => {
+    if (client.ended) throw (ended = client.ended)
     if (client.shouldStop()) throw (ended = new StoppedError())
     try {
       return await next(request)
@@ -144,19 +149,33 @@ async function receive(client: ClaudeClient, params: Anthropic.MessageStreamPara
 type PieceOutcome<T, R> = { piece: T; result: R } | { piece: T; error: unknown }
 
 // Reads a document piece by piece, keeping what works. A piece whose reply is too long is split and tried again; one that
-// fails for another reason is reported and left out. Only errors that concern the whole job end it.
-export async function readPieces<T, R>(pieces: T[], read: (piece: T) => Promise<R>, split: (piece: T) => T[], onDone: (piece: T) => void): Promise<PieceOutcome<T, R>[]> {
+// fails for another reason is reported and left out. Stop and errors that concern the whole job end it: nothing more is sent
+// in this run, `ended` says why, and the pieces that weren't reached carry that error too.
+export async function readPieces<T, R>(
+  client: ClaudeClient,
+  pieces: T[],
+  read: (piece: T) => Promise<R>,
+  split: (piece: T) => T[],
+  onDone: (piece: T) => void
+): Promise<{ outcomes: PieceOutcome<T, R>[]; ended?: unknown }> {
+  let ended: unknown
   // Failures in a row that are Claude's, not the document's
   let outages = 0
 
   const readPiece = async (piece: T): Promise<PieceOutcome<T, R>[]> => {
+    if (ended) return [{ piece, error: ended }]
     try {
       if (outages >= MAX_OUTAGES) throw new Error('Skipped because Claude kept failing.')
       const result = await read(piece)
       outages = 0
       return [{ piece, result }]
     } catch (error) {
-      if (error instanceof StoppedError || error instanceof WholeDocumentError || isAccountLevelError(error)) throw error
+      if (error instanceof WholeDocumentError) throw error
+      if (error instanceof StoppedError || isAccountLevelError(error)) {
+        client.ended ??= error
+        ended = client.ended
+        return [{ piece, error: ended }]
+      }
       const smaller = isTooLong(error) ? split(piece) : []
       if (smaller.length > 1) {
         const outcomes: PieceOutcome<T, R>[] = []
@@ -170,10 +189,25 @@ export async function readPieces<T, R>(pieces: T[], read: (piece: T) => Promise<
 
   const outcomes = await runPool(pieces, PIECES_AT_ONCE, async (piece) => {
     const result = await readPiece(piece)
-    onDone(piece)
+    if (!ended) onDone(piece)
     return result
   })
-  return outcomes.flat()
+  return { outcomes: outcomes.flat(), ended }
+}
+
+// For the note of a result that covers only the pieces read before the job ended. what: "pages" or "parts"
+export function describeEnd(ended: unknown, missing: number, total: number, what: string): string {
+  return `Only part of the document was read, because ${whyEnded(ended)}: ${missing} of ${total} ${what} are missing here.`
+}
+
+function whyEnded(err: unknown): string {
+  if (err instanceof StoppedError) return 'the job was stopped'
+  if (err instanceof Anthropic.APIConnectionError) return 'the connection to Anthropic was lost'
+  if (err instanceof Anthropic.APIError) {
+    if (err.type === 'billing_error' || err.status === 402 || /credit balance|billing/i.test(err.message)) return 'your Anthropic account ran out of credit'
+    if (err.status === 429 || /usage limit|spend limit/i.test(err.message)) return 'your Anthropic account reached its limit'
+  }
+  return `Claude couldn't be used any more (${describeClaudeError(err).replace(/\.$/, '')})`
 }
 
 // The reply doesn't fit, or the request itself is too big to send
@@ -201,6 +235,7 @@ export function isRequestLevelError(err: unknown): boolean {
 // The narrower set no other file would get past either: bad key, no credit, spend or rate limit, unknown model, no internet.
 // Any other bad request (an image Claude can't read, say) only concerns the file that caused it.
 export function isAccountLevelError(err: unknown): boolean {
+  if (err instanceof MissingKeyError) return true
   if (!(err instanceof Anthropic.APIError) || err instanceof Anthropic.APIConnectionTimeoutError) return false
   if (err instanceof Anthropic.APIConnectionError || [401, 402, 403, 404, 429].includes(err.status ?? 0)) return true
   return err.status === 400 && /credit balance|billing|usage limit|spend limit/i.test(err.message)

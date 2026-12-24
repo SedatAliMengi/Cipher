@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import type { AppInfo, Mode, ProcessOptions, Settings } from '../../electron/types'
-import { Button, Checkbox, useToast } from '../components/ui'
-import { errorMessage, formatCost, MODES } from '../lib/format'
+import type { Amount, AppInfo, Mode, ProcessOptions, Settings } from '../../electron/types'
+import { Button, Checkbox, Segmented, useToast } from '../components/ui'
+import { errorMessage, formatCost, MODES, TRAINING_DATA } from '../lib/format'
 import { useJob } from '../state/job'
+import { AMOUNTS } from './new/sources'
 import './settings.css'
 
 function Section({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) {
@@ -49,7 +50,7 @@ function Defaults() {
     }
   }
 
-  const option = (name: Exclude<keyof ProcessOptions, 'content'>, label: string) =>
+  const option = (name: Exclude<keyof ProcessOptions, 'content' | 'amount'>, label: string) =>
     settings && (
       <Checkbox checked={settings.options[name]} onChange={(checked) => void save({ ...settings, options: { ...settings.options, [name]: checked } })}>
         {label}
@@ -70,9 +71,17 @@ function Defaults() {
               ))}
             </select>
           </label>
-          {option('review', 'Double-check every pair (AI training data)')}
-          {option('extras', 'Make extra formats (AI training data)')}
-          {option('thorough', 'Make up to twice as many pairs (AI training data)')}
+          <div className="field">
+            <span className="field-label">How many flashcards and quiz questions</span>
+            <Segmented<Amount> label="How many flashcards and quiz questions" value={settings.options.amount} options={AMOUNTS} onChange={(amount) => void save({ ...settings, options: { ...settings.options, amount } })} />
+          </div>
+          {TRAINING_DATA && (
+            <>
+              {option('review', 'Double-check every answer (AI training data)')}
+              {option('extras', 'Make extra formats (AI training data)')}
+              {option('thorough', 'Make up to twice as many questions (AI training data)')}
+            </>
+          )}
           {option('readVisuals', 'Read images, charts and tables in PDFs')}
         </div>
       )}
@@ -123,7 +132,7 @@ export default function SettingsScreen() {
             </dl>
             {!info.hasApiKey && (
               <p className="set-muted">
-                Add <code>CLAUDE_API_KEY</code> to the .env file in Cipher's folder, then restart Cipher.
+                Add <code>CLAUDE_API_KEY</code> to the .env file in Cipher's folder, then restart Cipher. Clean text works without a key.
               </p>
             )}
           </div>
@@ -133,7 +142,7 @@ export default function SettingsScreen() {
       <Section title="Your data">
         {info && (
           <div className="set-stack">
-            <p className="set-muted">Your library is stored only on this computer. Deleted runs stay in Cipher's trash for 30 days.</p>
+            <p className="set-muted">Your library is stored only on this computer. Deleted results stay in Cipher's trash for 30 days.</p>
             <p className="set-path">{info.dataFolder}</p>
             <Button onClick={() => window.cipher.openDataFolder().catch((err) => toast(errorMessage(err)))}>Open folder</Button>
           </div>

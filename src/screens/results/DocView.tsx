@@ -1,11 +1,15 @@
-import { useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Button } from '../../components/ui'
 import Chart from './Chart'
 import { paragraphs, type Block, type Doc } from './doc'
+import Outline, { goToHeading, useCurrentHeading } from './Outline'
+import Quote from './Quote'
 
 const LEVELS = ['Beginner', 'Intermediate', 'Advanced']
 // Long bibliographies start collapsed
 const SHOWN_REFERENCES = 15
+// Fewer sections than this are quicker to scroll than to choose from
+const OUTLINE_FROM = 4
 
 function References({ items }: { items: string[] }) {
   const [all, setAll] = useState(false)
@@ -30,7 +34,7 @@ function BlockView({ block }: { block: Block }) {
   switch (block.type) {
     case 'prose':
       return (
-        <div className={block.large ? 'res-prose res-large' : 'res-prose'}>
+        <div className={['res-prose', block.large && 'res-large', block.aside && 'res-aside'].filter(Boolean).join(' ')}>
           {paragraphs(block.text).map((p, i) => (
             <p key={i}>{p}</p>
           ))}
@@ -50,14 +54,7 @@ function BlockView({ block }: { block: Block }) {
           {block.items.map((fact, i) => (
             <li key={i}>
               {fact.text}
-              {fact.quote && (
-                <details className="res-source">
-                  <summary>Quote from the document</summary>
-                  <blockquote>
-                    <mark>{fact.quote}</mark>
-                  </blockquote>
-                </details>
-              )}
+              <Quote quote={fact.quote} />
             </li>
           ))}
         </ul>
@@ -120,6 +117,10 @@ function BlockView({ block }: { block: Block }) {
           ))}
         </div>
       )
+    // Flashcards and quizzes have pages of their own
+    case 'quiz':
+    case 'answers':
+      return null
   }
 }
 
@@ -141,24 +142,37 @@ function Level({ level }: { level: string }) {
 
 // `runTitle` is already the page's heading, so a result title that only repeats it is left out
 export default function DocView({ page, runTitle }: { page: Doc; runTitle: string }) {
+  const ref = useRef<HTMLElement>(null)
+  const current = useCurrentHeading(ref)
+  const headings = useMemo(() => page.sections.map((s) => ({ label: s.heading, level: 1 })), [page])
+  const outline = headings.length >= OUTLINE_FROM
   const title = page.title !== runTitle ? page.title : ''
+
+  const jump = (index: number) => {
+    const heading = ref.current?.querySelector<HTMLElement>(`[data-heading="${index}"]`)
+    if (heading) goToHeading(heading)
+  }
+
   return (
-    <article className="res-doc">
-      {(title || page.lead || page.level) && (
-        <header className="res-opening">
-          {title && <h2>{title}</h2>}
-          {page.lead && <p className="res-lead">{page.lead}</p>}
-          {page.level && <Level level={page.level} />}
-        </header>
-      )}
-      {page.sections.map(({ heading, block }) => (
-        <section key={heading} className="res-section" data-wide={block.type === 'metrics' || undefined}>
-          <h2>{heading}</h2>
-          <div className="res-body">
+    <div className="res-reading">
+      {outline && <Outline headings={headings} current={current} onJump={jump} />}
+      <article ref={ref} className="res-doc">
+        {(title || page.lead || page.level) && (
+          <header className="res-opening">
+            {title && <h2>{title}</h2>}
+            {page.lead && <p className="res-lead">{page.lead}</p>}
+            {page.level && <Level level={page.level} />}
+          </header>
+        )}
+        {page.sections.map(({ heading, block }, i) => (
+          <section key={i} className="res-section">
+            <h2 data-heading={i} tabIndex={-1}>
+              {heading}
+            </h2>
             <BlockView block={block} />
-          </div>
-        </section>
-      ))}
-    </article>
+          </section>
+        ))}
+      </article>
+    </div>
   )
 }

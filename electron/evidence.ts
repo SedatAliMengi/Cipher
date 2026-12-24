@@ -7,24 +7,60 @@ export function quoteFound(quote: string, passage: string): boolean {
   return createQuoteFinder(passage)(quote)
 }
 
-// For many quotes from one long text, which then only has to be prepared once
+// For many quotes from one long text, which then only has to be prepared once.
+// Claude often leaves out Markdown marks, so a quote that isn't found is looked for once more without them on both sides.
 export function createQuoteFinder(passage: string): (quote: string) => boolean {
   const text = matchable(passage)
-  return (quote) => {
-    const parts = quote
-      .split(/\.\.\.|…|(?<=[.!?])\s+/)
-      .map((part) => matchable(part).replace(/^["'\s]+|["'\s.!?;:,]+$/g, ''))
-      .filter(isDistinctive)
-    return parts.length > 0 && parts.every((part) => text.includes(part))
-  }
+  let unmarked: string | undefined
+  return (quote) => isIn(text, quote) || isIn((unmarked ??= matchable(withoutMarks(passage))), withoutMarks(quote))
 }
+
+function isIn(text: string, quote: string): boolean {
+  const parts = quote
+    .split(/\.\.\.|…|(?<=[.!?])\s+/)
+    .map((part) => trimmed(matchable(part)))
+    .filter(isDistinctive)
+  return parts.length > 0 && parts.every((part) => text.includes(part))
+}
+
+const trimmed = (part: string) => part.replace(/^["'\s]+|["'\s.!?;:,]+$/g, '')
+
+// Whole lines and table rows prove something however short they are: "No smoking.", "| gato | cat |"
+export function createLineFinder(passage: string): (quote: string) => boolean {
+  const key = (line: string) => trimmed(matchable(withoutMarks(line)).replace(/^[|\s]+|[|\s]+$/g, ''))
+  const lines = new Set(passage.split('\n').flatMap((line) => [key(line), key(line.replace(/^\s*\d{1,3}[.)]\s+/, ''))]))
+  return (quote) => /\p{L}/u.test(quote) && lines.has(key(quote))
+}
+
+// Markdown marks: quote, heading and list marks at the start of a line, code and emphasis marks, and links except for their text.
+// snake_case, 2*3 and 2**3 keep theirs. Everything a match covers can be left out.
+const LINK_TARGET = String.raw`\((?:[^()\s]|\([^()\s]{0,200}\)){1,1000}\)`
+export const MARKS = new RegExp(
+  [
+    String.raw`^[^\S\n]*(?:>[^\S\n]*)+(?:(?:#{1,6}|[*+•-])(?=\s))?`,
+    String.raw`^[^\S\n]*(?:#{1,6}|[*+•-])(?=\s)`,
+    String.raw`\\(?=[\\*_\x60#>|[\]()~+.!{}-])`,
+    String.raw`\x60+|~~`,
+    String.raw`(?<![\d*])\*{2,}|(?<!\*)\*{2,}(?![\d*])`,
+    String.raw`(?<![\p{L}\p{N})*])\*(?=[^\s*])|(?<=[^\s*])\*(?![\p{L}\p{N}(*])`,
+    String.raw`(?<![\p{L}\p{N}_])_+|(?<!_)_+(?![\p{L}\p{N}_])`,
+    String.raw`!?\[(?=[^[\]\n]{0,300}\]${LINK_TARGET})|\](?=\()(?<=\[[^[\]\n]{0,300}\])${LINK_TARGET}`,
+  ].join('|'),
+  'gmu'
+)
+
+export const withoutMarks = (text: string) => text.replace(MARKS, '')
 
 // One or two words could match anywhere, so they prove nothing. Table rows are short but specific:
 // "Paris,2100000,105" has no spaces, and "| Coffee | 3.50 |" only two values.
 export function isDistinctive(part: string): boolean {
-  const words = part.match(/[\p{L}\p{N}]+/gu)?.length ?? 0
+  // Chinese, Japanese and Thai don't put spaces between words, which are about two characters long
+  const unspaced = part.match(UNSPACED)?.length ?? 0
+  const words = (part.replace(UNSPACED, ' ').match(/[\p{L}\p{N}]+/gu)?.length ?? 0) + Math.floor(unspaced / 2)
   return words >= 3 || (words === 2 && /[|,;]/.test(part) && /\d/.test(part))
 }
+
+export const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/gu
 
 function matchable(text: string): string {
   return text

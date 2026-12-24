@@ -29,6 +29,8 @@ const api: CipherApi = {
   deleteRun: call('deleteRun'),
   restoreRun: call('restoreRun'),
   exportRun: call('exportRun'),
+  downloadRun: call('downloadRun'),
+  showLastDownload: call('showLastDownload'),
 
   updatePairs: call('updatePairs'),
   combineRuns: call('combineRuns'),
