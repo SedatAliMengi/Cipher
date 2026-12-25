@@ -1,51 +1,75 @@
 import fs from 'fs'
 import path from 'path'
-import type Anthropic from '@anthropic-ai/sdk'
 import { convert } from 'html-to-text'
 import JSZip from 'jszip'
 import mammoth from 'mammoth'
 import { PDFParse } from 'pdf-parse'
 import { PDFDocument } from 'pdf-lib'
-import { askForText } from './claude'
+import { askForText, describeEnd, readPieces, RefusalError, type ClaudeClient } from './claude'
 import { IMAGE_EXTENSIONS, isSupported, MAX_FOLDER_FILES } from './fileTypes'
-import { runPool, StoppedError, type Hooks } from './jobs'
+import type { Hooks } from './jobs'
+import { addParagraphs, withoutWebMenus, type PdfPage, type TextItem } from './pdfText'
 import type { SourceRef } from './types'
 
-export type Extracted = { text: string; method: string }
-export type ExtractContext = Hooks & { client: Anthropic; model: string; readVisuals: boolean }
+// gap says how much of the document couldn't be read
+export type Extracted = { text: string; method: string; gap?: string }
+// keepsPartial: the pages read before Stop or an account error are a result by themselves. Everything else needs Claude again afterwards.
+export type ExtractContext = Hooks & { client: ClaudeClient; model: string; readVisuals: boolean; keepsPartial?: boolean }
 
-// Pages sent to Claude per request, and how many requests run at once
+// Pages sent to Claude per request
 const PAGES_PER_READ = 10
-const READ_CONCURRENCY = 3
 // Below this many characters per page, a PDF is mostly scanned images with little or no text layer
 const MIN_CHARS_PER_PAGE = 100
 // Claude takes at most 5 MB of base64 per image, which is 3.75 MB of file
 const MAX_IMAGE_BASE64 = 5 * 1024 * 1024
 const MAX_SHEET_ROWS = 5000
+// PowerPoint, Word and Excel files, EPUBs and web pages keep more of their structure in cleanText.ts, which shares the readers below
 
 export async function extractSource(source: SourceRef, ctx: ExtractContext): Promise<Extracted> {
   if (source.kind === 'url') return extractUrl(source.url, ctx)
 
   const ext = path.extname(source.path).toLowerCase()
   if (IMAGE_EXTENSIONS.includes(ext)) return extractImage(await fs.promises.readFile(source.path), ctx)
+  if (ext === '.pdf') return extractPdf(await fs.promises.readFile(source.path), ctx)
+  return readTextDocument(source.path, ext)
+}
+
+// What a file holds, found out on this computer for free: its text, and the pages Claude would have to read.
+// needsClaude means that text is missing (images, scanned PDFs), so those pages are always read.
+export type LocalFacts = { text: string; pages: number; needsClaude: boolean }
+
+export async function inspectFile(filePath: string): Promise<LocalFacts> {
+  const ext = path.extname(filePath).toLowerCase()
+  if (IMAGE_EXTENSIONS.includes(ext)) {
+    checkImage(await fs.promises.readFile(filePath))
+    return { text: '', pages: 1, needsClaude: true }
+  }
+  if (ext !== '.pdf') return { text: (await readTextDocument(filePath, ext)).text, pages: 0, needsClaude: false }
+
+  const buffer = await fs.promises.readFile(filePath)
+  const parsed = await readPdfText(buffer).catch(() => null)
+  if (parsed && !isScanned(parsed)) return { text: parsed.text, pages: parsed.pages, needsClaude: false }
+  return { text: '', pages: (await openPdf(buffer)).pageCount, needsClaude: true }
+}
+
+// Every type that can be read completely without Claude
+async function readTextDocument(filePath: string, ext: string): Promise<Extracted> {
   switch (ext) {
-    case '.pdf':
-      return extractPdf(await fs.promises.readFile(source.path), ctx)
     case '.docx':
-      return { text: (await mammoth.extractRawText({ path: source.path })).value, method: 'Word document' }
+      return { text: (await mammoth.extractRawText({ path: filePath })).value, method: 'Word document' }
     case '.pptx':
-      return { text: await extractPptx(source.path), method: 'PowerPoint slides and notes' }
+      return { text: await extractPptx(filePath), method: 'PowerPoint slides and notes' }
     case '.xlsx':
-      return extractXlsx(source.path)
+      return extractXlsx(filePath)
     case '.epub':
-      return { text: await extractEpub(source.path), method: 'EPUB book' }
+      return { text: await extractEpub(filePath), method: 'EPUB book' }
     case '.html':
     case '.htm':
-      return { text: htmlToText(await readText(source.path)), method: 'HTML file' }
+      return { text: htmlToText(decodeHtml(await fs.promises.readFile(filePath))), method: 'HTML file' }
     case '.txt':
     case '.md':
     case '.csv':
-      return { text: await readText(source.path), method: 'text file' }
+      return { text: await readText(filePath), method: 'text file' }
     default:
       throw new Error(`Unsupported file type: ${ext || 'no extension'}`)
   }
@@ -69,84 +93,148 @@ export async function listSupportedFiles(dir: string): Promise<{ files: string[]
   return { files: found.slice(0, MAX_FOLDER_FILES), truncated: found.length > MAX_FOLDER_FILES }
 }
 
-async function readText(filePath: string): Promise<string> {
-  return (await fs.promises.readFile(filePath, 'utf8')).replace(/^﻿/, '')
+export async function readText(filePath: string): Promise<string> {
+  return decodeText(await fs.promises.readFile(filePath))
+}
+
+// UTF-8 or UTF-16 when the file says so or fits, otherwise the encoding it declares, otherwise Turkish Windows text
+export function decodeText(bytes: Buffer, declared = ''): string {
+  const mark = bytes.toString('hex', 0, 3)
+  if (mark.startsWith('fffe')) return new TextDecoder('utf-16le').decode(bytes)
+  if (mark.startsWith('feff')) return new TextDecoder('utf-16be').decode(bytes)
+
+  const text = new TextDecoder().decode(bytes)
+  const broken = text.match(/\ufffd/g)?.length ?? 0
+  // A damaged character or two in a UTF-8 file doesn't make it another encoding
+  if (!broken || mark === 'efbbbf' || broken < (text.match(/[^\x00-\x7f]/g)?.length ?? 0) / 10) return text
+  try {
+    return new TextDecoder(/^(utf-?8)?$/i.test(declared) ? 'windows-1254' : declared).decode(bytes)
+  } catch {
+    // An encoding name that doesn't exist
+    return new TextDecoder('windows-1254').decode(bytes)
+  }
+}
+
+export function decodeHtml(bytes: Buffer, declared?: string): string {
+  return decodeText(bytes, declared ?? /<meta[^>]+charset\s*=\s*["']?([\w-]+)/i.exec(bytes.toString('latin1', 0, 4096))?.[1])
 }
 
 // --- PDFs and images -------------------------------------------------------------
 
-async function extractPdf(buffer: Buffer, ctx: ExtractContext): Promise<Extracted> {
+// format says how the pages become one text, when Claude isn't needed to read them
+export async function extractPdf(buffer: Buffer, ctx: ExtractContext, format = joinPages): Promise<Extracted> {
   const parsed = await readPdfText(buffer).catch(() => null)
   if (!parsed) {
-    return { text: await readPdfWithClaude(buffer, ctx), method: "PDF read by Claude (its text couldn't be extracted locally)" }
+    return { ...(await readPdfWithClaude(buffer, ctx)), method: "PDF read by Claude (its text couldn't be extracted locally)" }
   }
-  const scanned = parsed.text.trim().length < MIN_CHARS_PER_PAGE * Math.max(parsed.pages, 1)
-  if (!scanned && !ctx.readVisuals) return { text: parsed.text, method: 'PDF text' }
+  const scanned = isScanned(parsed)
+  if (!scanned && !ctx.readVisuals) return { text: format === joinPages ? parsed.text : format(parsed.contents), method: 'PDF text' }
 
-  const text = await readPdfWithClaude(buffer, ctx)
-  return { text, method: scanned ? 'scanned PDF, read by Claude' : 'PDF read by Claude, including images and tables' }
+  return { ...(await readPdfWithClaude(buffer, ctx)), method: scanned ? 'scanned PDF, read by Claude' : 'PDF read by Claude, including images and tables' }
 }
 
-// The PDF's own text layer, read locally for free, with a blank line between pages
-async function readPdfText(buffer: Buffer): Promise<{ text: string; pages: number }> {
+function isScanned({ text, pages }: { text: string; pages: number }): boolean {
+  return text.trim().length < MIN_CHARS_PER_PAGE * Math.max(pages, 1)
+}
+
+// The PDF's own text layer, read locally for free
+async function readPdfText(buffer: Buffer): Promise<{ text: string; pages: number; contents: PdfPage[] }> {
   // A copy, because the PDF engine may take over (and empty) the memory it is given
   const parser = new PDFParse({ data: new Uint8Array(buffer) })
   try {
     const result = await parser.getText({ pageJoiner: '\n\n' })
-    return { text: result.text, pages: result.total }
+    const contents: PdfPage[] = []
+    for (const { num, text } of result.pages) contents.push({ text, items: await textItems(parser, num) })
+    return { text: joinPages(contents), pages: result.total, contents }
   } finally {
     await parser.destroy()
   }
 }
 
-// Sends the PDF in parts of PAGES_PER_READ pages, so each request only pays for the pages it reads
-async function readPdfWithClaude(buffer: Buffer, ctx: ExtractContext): Promise<string> {
-  const { pdf, pageCount } = await openPdf(buffer)
-  // pdf-lib can't decrypt, so pages copied out of an encrypted PDF would be unreadable
-  if (pdf.isEncrypted) {
-    throw new Error('This PDF is encrypted, so its pages can\'t be sent to Claude. Save an unprotected copy (for example with "Print to PDF") and try again.')
+const joinPages = (pages: PdfPage[]) => withoutWebMenus(pages.map(({ text, items }) => addParagraphs(text, items)).join('\n\n').split('\0').join(''))
+
+type PdfDocument = { getPage(page: number): Promise<{ getTextContent(): Promise<{ items: (TextItem | object)[] }> }> }
+
+// Where the text sits on a page. The parser keeps its document to itself, so without it the text just stays as it was read.
+async function textItems(parser: PDFParse, page: number): Promise<TextItem[]> {
+  try {
+    const { doc } = parser as unknown as { doc: PdfDocument }
+    const { items } = await (await doc.getPage(page)).getTextContent()
+    return items.filter((item): item is TextItem => 'str' in item)
+  } catch {
+    return []
   }
-  const starts = Array.from({ length: Math.ceil(pageCount / PAGES_PER_READ) }, (_, i) => i * PAGES_PER_READ)
+}
+
+type PageRange = { first: number; count: number }
+
+// Sends the PDF in parts of PAGES_PER_READ pages, so each request only pays for the pages it reads.
+// Pages that can't be read leave a line saying so in the text.
+async function readPdfWithClaude(buffer: Buffer, ctx: ExtractContext): Promise<{ text: string; gap?: string }> {
+  const { pdf, pageCount } = await openPdf(buffer)
+  const ranges = pageRanges(1, pageCount, PAGES_PER_READ)
   let read = 0
   ctx.onProgress(`Reading pages with Claude… 0 of ${pageCount}`, 0, pageCount)
 
-  const parts = await runPool(starts, READ_CONCURRENCY, async (start) => {
-    if (ctx.shouldStop()) throw new StoppedError()
-    const end = Math.min(start + PAGES_PER_READ, pageCount)
-    const part = await PDFDocument.create()
-    const pages = await part.copyPages(pdf, Array.from({ length: end - start }, (_, i) => start + i))
-    for (const page of pages) part.addPage(page)
-    const data = Buffer.from(await part.save()).toString('base64')
+  const { outcomes, ended } = await readPieces(
+    ctx.client,
+    ranges,
+    (range) => readPages(pdf, range, ctx),
+    ({ first, count }, error) => (error instanceof RefusalError ? [] : pageRanges(first, count, Math.ceil(count / 2))),
+    ({ count }) => {
+      read += count
+      ctx.onProgress(`Reading pages with Claude… ${read} of ${pageCount}`, read, pageCount)
+    }
+  )
 
-    const text = await askForText(ctx.client, ctx.model, [
-      { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } },
-      { type: 'text', text: transcribePrompt('these PDF pages', start + 1) },
-    ])
-    read += end - start
-    ctx.onProgress(`Reading pages with Claude… ${read} of ${pageCount}`, read, pageCount)
-    return text
-  })
-  return parts.join('\n\n')
+  const failed = outcomes.filter((o) => 'error' in o)
+  if (ended && (!ctx.keepsPartial || failed.length === outcomes.length)) throw ended
+  if (failed.length === outcomes.length) throw failed[0].error
+  const count = (pieces: typeof failed) => pieces.reduce((total, { piece }) => total + piece.count, 0)
+  const notReached = count(failed.filter(({ error }) => error === ended))
+  const missing = count(failed) - notReached
+  const gaps = [
+    notReached && describeEnd(ended, notReached, pageCount, 'pages'),
+    missing && `${missing} of ${pageCount} pages couldn't be read.`,
+  ].filter(Boolean)
+  return {
+    text: outcomes.map((o) => ('error' in o ? `[${pagesLabel(o.piece)} ${o.error === ended ? (o.piece.count === 1 ? 'was not read' : 'were not read') : 'could not be read'}]` : o.result)).join('\n\n'),
+    ...(gaps.length && { gap: gaps.join(' ') }),
+  }
+}
+
+function pageRanges(first: number, count: number, size: number): PageRange[] {
+  return Array.from({ length: Math.ceil(count / size) }, (_, i) => ({ first: first + i * size, count: Math.min(size, count - i * size) }))
+}
+
+const pagesLabel = ({ first, count }: PageRange) => (count === 1 ? `Page ${first}` : `Pages ${first} to ${first + count - 1}`)
+
+async function readPages(pdf: PDFDocument, { first, count }: PageRange, ctx: ExtractContext): Promise<string> {
+  const part = await PDFDocument.create()
+  const pages = await part.copyPages(pdf, Array.from({ length: count }, (_, i) => first - 1 + i))
+  for (const page of pages) part.addPage(page)
+  const data = Buffer.from(await part.save()).toString('base64')
+  return askForText(ctx.client, ctx.model, [
+    { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } },
+    { type: 'text', text: transcribePrompt('these PDF pages', first) },
+  ])
 }
 
 // pdf-lib accepts some broken files and only fails once their pages are read, so both steps share one check
 async function openPdf(buffer: Buffer): Promise<{ pdf: PDFDocument; pageCount: number }> {
-  try {
-    const pdf = await PDFDocument.load(buffer, { ignoreEncryption: true })
-    const pageCount = pdf.getPageCount()
-    if (pageCount > 0) return { pdf, pageCount }
-  } catch {
-    // reported below
+  const opened = await PDFDocument.load(buffer, { ignoreEncryption: true })
+    .then((pdf) => ({ pdf, pageCount: pdf.getPageCount() }))
+    .catch(() => null)
+  if (!opened?.pageCount) throw new Error("This PDF couldn't be opened. It may be damaged.")
+  // pdf-lib can't decrypt, so pages copied out of an encrypted PDF would be unreadable
+  if (opened.pdf.isEncrypted) {
+    throw new Error('This PDF is encrypted, so its pages can\'t be sent to Claude. Save an unprotected copy (for example with "Print to PDF") and try again.')
   }
-  throw new Error("This PDF couldn't be opened. It may be damaged.")
+  return opened
 }
 
-async function extractImage(buffer: Buffer, ctx: ExtractContext): Promise<Extracted> {
-  const mediaType = imageType(buffer)
-  if (!mediaType) throw new Error("This isn't a PNG, JPEG, WebP or GIF image. Open it in an image editor, save it as JPEG or PNG, and try again.")
-  if (Math.ceil(buffer.length / 3) * 4 > MAX_IMAGE_BASE64) {
-    throw new Error('Images must be smaller than 3.75 MB. Save it as a JPEG or scale it down, then try again.')
-  }
+export async function extractImage(buffer: Buffer, ctx: ExtractContext): Promise<Extracted> {
+  const mediaType = checkImage(buffer)
   ctx.onProgress('Reading the image with Claude…', 0, 1)
   const text = await askForText(ctx.client, ctx.model, [
     { type: 'image', source: { type: 'base64', media_type: mediaType, data: buffer.toString('base64') } },
@@ -156,8 +244,20 @@ async function extractImage(buffer: Buffer, ctx: ExtractContext): Promise<Extrac
   return { text, method: 'image, read by Claude' }
 }
 
+// The image's type, after checking that Claude can take it
+function checkImage(buffer: Buffer): ImageType {
+  const mediaType = imageType(buffer)
+  if (!mediaType) throw new Error("This isn't a PNG, JPEG, WebP or GIF image. Open it in an image editor, save it as JPEG or PNG, and try again.")
+  if (Math.ceil(buffer.length / 3) * 4 > MAX_IMAGE_BASE64) {
+    throw new Error('Images must be smaller than 3.75 MB. Save it as a JPEG or scale it down, then try again.')
+  }
+  return mediaType
+}
+
+type ImageType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
+
 // The real format, from the file's first bytes: a photo named .png is often a JPEG, and Claude rejects a mismatched type
-export function imageType(buffer: Buffer): 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | null {
+export function imageType(buffer: Buffer): ImageType | null {
   const startsWith = (...bytes: number[]) => bytes.every((b, i) => buffer[i] === b)
   const text = (from: number, to: number) => buffer.toString('latin1', from, to)
   if (startsWith(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return 'image/png'
@@ -179,6 +279,16 @@ function transcribePrompt(what: string, firstPage?: number): string {
 // --- Web pages and HTML ----------------------------------------------------------
 
 async function extractUrl(url: string, ctx: ExtractContext): Promise<Extracted> {
+  const { bytes, type, charset } = await download(url, ctx)
+  if (type === 'application/pdf') return extractPdf(bytes, ctx)
+  if (type.startsWith('image/')) return extractImage(bytes, ctx)
+  return { text: type.includes('html') ? htmlToText(decodeHtml(bytes, charset)) : decodeText(bytes, charset), method: 'web page' }
+}
+
+// type is 'application/pdf', an image type, or one that contains 'html' or is 'text/plain'
+const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+
+export async function download(url: string, ctx: ExtractContext): Promise<{ bytes: Buffer; type: string; charset?: string }> {
   let parsed: URL
   try {
     parsed = new URL(url)
@@ -196,22 +306,45 @@ async function extractUrl(url: string, ctx: ExtractContext): Promise<Extracted> 
   })
   if (!response.ok) throw new Error(`${url} returned an error (HTTP ${response.status}).`)
 
-  const type = response.headers.get('content-type') ?? ''
-  if (type.includes('application/pdf')) return extractPdf(Buffer.from(await response.arrayBuffer()), ctx)
-  if (type.startsWith('image/')) return extractImage(Buffer.from(await response.arrayBuffer()), ctx)
-  if (!/html|text\/plain/.test(type)) throw new Error(`${url} isn't a web page (${type.split(';')[0] || 'unknown type'}).`)
-  const body = await response.text()
-  return { text: type.includes('html') ? htmlToText(body) : body, method: 'web page' }
+  const header = response.headers.get('content-type') ?? ''
+  const type = /application\/pdf|^image\/[\w.+-]+|text\/plain|[\w/+-]*html/.exec(header)?.[0]
+  if (!type) throw new Error(`${url} isn't a web page (${header.split(';')[0] || 'unknown type'}).`)
+  return { bytes: await readBody(response, url), type, charset: /charset\s*=\s*["']?([\w-]+)/i.exec(header)?.[1] }
 }
+
+async function readBody(response: Response, url: string): Promise<Buffer> {
+  const pieces: Uint8Array[] = []
+  let size = 0
+  try {
+    for await (const piece of (response.body ?? []) as AsyncIterable<Uint8Array>) {
+      size += piece.length
+      if (size > MAX_DOWNLOAD_BYTES) break
+      pieces.push(piece)
+    }
+  } catch {
+    throw new Error(`The download of ${url} broke off or took too long. Try again.`)
+  }
+  if (size > MAX_DOWNLOAD_BYTES) throw new Error(`${url} is larger than ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MB, which is too big to download here.`)
+  return Buffer.concat(pieces)
+}
+
+// What Wikipedia and other wikis put around an article: languages, contents, boxes with related articles, categories.
+// The names are only this clear on a wiki; elsewhere they could stand for the text itself.
+const WIKI_JUNK = ['mw-portlet', 'vector-dropdown', 'vector-toc', 'toc', 'navbox', 'navbox-styles', 'catlinks', 'mw-editsection', 'mw-jump-link', 'sistersitebox', 'authority-control', 'printfooter', 'noprint', 'ambox']
+const isWiki = (html: string) => /<meta\b[^>]*\bcontent="MediaWiki\b/i.test(html)
+
+// Class names of the elements to leave out of a page, on top of <nav>, <footer> and the like
+export const junkClasses = (html: string): string[] => (isWiki(html) ? WIKI_JUNK : [])
 
 // The page's main content: the first of <article>, <main> or <body> with real text, without menus, footers or images
 function htmlToText(html: string): string {
   for (const base of ['article', 'main', 'body']) {
     const text = convert(html, {
       wordwrap: false,
-      baseElements: { selectors: [base] },
+      // Without this, a page that has no <article> would be taken whole, menus included
+      baseElements: { selectors: [base], returnDomByDefault: base === 'body' },
       selectors: [
-        ...['nav', 'footer', 'aside', 'form', 'script', 'style', 'noscript', 'svg', 'img'].map((selector) => ({ selector, format: 'skip' })),
+        ...['nav', 'footer', 'aside', 'form', 'script', 'style', 'noscript', 'svg', 'img', '[role=navigation]', ...junkClasses(html).map((name) => `.${name}`)].map((selector) => ({ selector, format: 'skip' })),
         { selector: 'a', options: { ignoreHref: true } },
         ...['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].map((selector) => ({ selector, options: { uppercase: false } })),
       ],
@@ -230,18 +363,24 @@ async function loadZip(filePath: string): Promise<JSZip> {
 }
 
 async function extractPptx(filePath: string): Promise<string> {
+  const slides = (await readSlides(filePath)).map(({ number, xml, notes }) =>
+    [`## Slide ${number}`, ...paragraphs(xml), ...(notes.length ? ['', `Notes: ${notes.join(' ')}`] : [])].join('\n')
+  )
+  return slides.join('\n\n')
+}
+
+export async function readSlides(filePath: string): Promise<{ number: number; xml: string; notes: string[] }[]> {
   const zip = await loadZip(filePath)
-  const slides: string[] = []
+  const slides: { number: number; xml: string; notes: string[] }[] = []
   for (const [i, slidePath] of (await slideOrder(zip)).entries()) {
     const xml = await zip.file(slidePath)?.async('string')
     if (!xml) continue
     const notesPath = [...(await readRels(zip, slidePath)).values()].find((r) => r.type.endsWith('/notesSlide'))?.target
     const notesXml = notesPath ? await zip.file(notesPath)?.async('string') : undefined
     // Notes pages also contain the slide number as a paragraph of its own
-    const notes = notesXml ? paragraphs(notesXml).filter((line) => !/^\d+$/.test(line)) : []
-    slides.push([`## Slide ${i + 1}`, ...paragraphs(xml), ...(notes.length ? ['', `Notes: ${notes.join(' ')}`] : [])].join('\n'))
+    slides.push({ number: i + 1, xml, notes: notesXml ? paragraphs(notesXml).filter((line) => !/^\d+$/.test(line)) : [] })
   }
-  return slides.join('\n\n')
+  return slides
 }
 
 // Slides in presentation order; the file names (slide1.xml, …) keep their original numbers after slides are moved
@@ -259,7 +398,7 @@ async function slideOrder(zip: JSZip): Promise<string[]> {
 }
 
 // Text of every <a:p> paragraph, joining its <a:t> runs
-function paragraphs(xml: string): string[] {
+export function paragraphs(xml: string): string[] {
   return xml
     .split(/<\/a:p>/)
     .map((p) => [...p.matchAll(/<a:t(?:\s[^>]*)?>([^<]*)<\/a:t>/g)].map((m) => decodeXml(m[1])).join('').trim())
@@ -267,33 +406,64 @@ function paragraphs(xml: string): string[] {
 }
 
 async function extractXlsx(filePath: string): Promise<Extracted> {
+  const { sheets, truncated } = await readSheets(filePath, MAX_SHEET_ROWS)
+  const limit = MAX_SHEET_ROWS.toLocaleString('en-US')
+  return {
+    text: sheets.map(({ name, rows }) => `## Sheet: ${name}\n\n${markdownTable(rows)}`).join('\n\n'),
+    method: truncated ? `Excel workbook (only the first ${limit} rows)` : 'Excel workbook',
+  }
+}
+
+// Excel stores a date as a number of days. With `dates` they are written as dates instead.
+export async function readSheets(filePath: string, maxRows: number, dates = false): Promise<{ sheets: { name: string; rows: string[][] }[]; truncated: boolean }> {
   const zip = await loadZip(filePath)
   const shared = sharedStrings((await zip.file('xl/sharedStrings.xml')?.async('string')) ?? '')
   const workbook = (await zip.file('xl/workbook.xml')?.async('string')) ?? ''
   const rels = await readRels(zip, 'xl/workbook.xml')
+  const isDate = dates ? dateStyles((await zip.file('xl/styles.xml')?.async('string')) ?? '') : []
+  const from1904 = /<workbookPr\b[^>]*\bdate1904="(?:1|true)"/.test(workbook)
 
-  const sheets: string[] = []
-  let rowsLeft = MAX_SHEET_ROWS
+  const sheets: { name: string; rows: string[][] }[] = []
+  let rowsLeft = maxRows
   let truncated = false
   for (const [tag] of workbook.matchAll(/<sheet\b[^>]*>/g)) {
     const target = rels.get(attr(tag, 'r:id'))?.target
     const xml = target ? await zip.file(target)?.async('string') : undefined
     if (!xml) continue
-    const rows = sheetRows(xml, shared)
+    const rows = sheetRows(xml, shared, (style, raw) => (isDate[style] ? asDate(raw, from1904) : raw))
     if (rows.length > rowsLeft) truncated = true
-    sheets.push(`## Sheet: ${decodeXml(attr(tag, 'name'))}\n\n${markdownTable(rows.slice(0, rowsLeft))}`)
+    sheets.push({ name: decodeXml(attr(tag, 'name')), rows: rows.slice(0, rowsLeft) })
     rowsLeft -= Math.min(rows.length, rowsLeft)
     if (rowsLeft <= 0) break
   }
-  const limit = MAX_SHEET_ROWS.toLocaleString('en-US')
-  return { text: sheets.join('\n\n'), method: truncated ? `Excel workbook (only the first ${limit} rows)` : 'Excel workbook' }
+  return { sheets, truncated }
+}
+
+// For every cell style: does it show its number as a date?
+function dateStyles(xml: string): boolean[] {
+  const custom = new Map((xml.match(/<numFmt\b[^>]*>/g) ?? []).map((tag) => [attr(tag, 'numFmtId'), decodeXml(attr(tag, 'formatCode'))]))
+  const formats = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(xml)?.[1] ?? ''
+  return (formats.match(/<xf\b[^>]*>/g) ?? []).map((tag) => {
+    const id = attr(tag, 'numFmtId')
+    // Texts in quotes and parts like [Red] can hold these letters too. Without a day or year it is a time or a duration.
+    const code = custom.get(id)?.replace(/"[^"]*"|\[[^\]]*\]|\\./g, '')
+    return code === undefined ? ['14', '15', '16', '17', '22'].includes(id) : /[dy]/i.test(code)
+  })
+}
+
+function asDate(raw: string, from1904: boolean): string {
+  const days = Number(raw)
+  if (!raw || !(days >= 1) || days > 2_958_465) return raw
+  // Day 25,569 is 1 January 1970
+  const date = new Date(Math.round((days + (from1904 ? 1462 : 0) - 25_569) * 86_400) * 1000).toISOString()
+  return days % 1 ? date.slice(0, 16).replace('T', ' ') : date.slice(0, 10)
 }
 
 function sharedStrings(xml: string): string[] {
   return (xml.match(/<si\b[^>]*>[\s\S]*?<\/si>/g) ?? []).map((si) => [...si.matchAll(/<t(?:\s[^>]*)?>([^<]*)<\/t>/g)].map((m) => decodeXml(m[1])).join(''))
 }
 
-function sheetRows(xml: string, shared: string[]): string[][] {
+function sheetRows(xml: string, shared: string[], show: (style: number, raw: string) => string): string[][] {
   const rows: string[][] = []
   // Empty self-closing rows come first in the pattern so they can't swallow the next row
   for (const [, inner] of xml.matchAll(/<row\b[^>]*\/>|<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
@@ -307,7 +477,8 @@ function sheetRows(xml: string, shared: string[]): string[][] {
         type === 's' ? shared[Number(raw)] ?? ''
         : type === 'inlineStr' ? [...content.matchAll(/<t(?:\s[^>]*)?>([^<]*)<\/t>/g)].map((m) => decodeXml(m[1])).join('')
         : type === 'b' ? (raw === '1' ? 'TRUE' : 'FALSE')
-        : decodeXml(raw)
+        : type && type !== 'n' ? decodeXml(raw)
+        : show(Number(/\bs="(\d+)"/.exec(attrs)?.[1] ?? -1), decodeXml(raw))
       cells[column >= 0 ? column : cells.length] = value
     }
     if (cells.some((cell) => cell?.trim())) rows.push(Array.from(cells, (cell) => cell ?? ''))
@@ -320,15 +491,20 @@ function columnIndex(letters: string): number {
   return [...letters].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1
 }
 
-function markdownTable(rows: string[][]): string {
+export function markdownTable(rows: string[][]): string {
   if (!rows.length) return '(empty sheet)'
-  const width = Math.max(...rows.map((r) => r.length))
+  const width = rows.reduce((most, row) => Math.max(most, row.length), 0)
   const cell = (value: string) => value.replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ')
   const line = (row: string[]) => `| ${Array.from({ length: width }, (_, i) => cell(row[i] ?? '')).join(' | ')} |`
   return [line(rows[0]), `|${' --- |'.repeat(width)}`, ...rows.slice(1).map(line)].join('\n')
 }
 
 async function extractEpub(filePath: string): Promise<string> {
+  return (await readChapters(filePath)).chapters.map(htmlToText).filter(Boolean).join('\n\n')
+}
+
+// The HTML of every chapter, in reading order
+export async function readChapters(filePath: string): Promise<{ title: string; chapters: string[] }> {
   const zip = await loadZip(filePath)
   const container = (await zip.file('META-INF/container.xml')?.async('string')) ?? ''
   const opfPath = attr(/<rootfile\b[^>]*>/.exec(container)?.[0] ?? '', 'full-path')
@@ -340,12 +516,10 @@ async function extractEpub(filePath: string): Promise<string> {
   const chapters: string[] = []
   for (const tag of opf.match(/<itemref\b[^>]*>/g) ?? []) {
     const href = manifest.get(attr(tag, 'idref'))
-    if (!href) continue
-    const html = await zip.file(path.posix.join(baseDir, decodeURIComponent(href)))?.async('string')
-    const text = html ? htmlToText(html) : ''
-    if (text) chapters.push(text)
+    const html = href ? await zip.file(path.posix.join(baseDir, decodeURIComponent(href)))?.async('string') : undefined
+    if (html) chapters.push(html)
   }
-  return chapters.join('\n\n')
+  return { title: decodeXml(/<dc:title\b[^>]*>([^<]*)</.exec(opf)?.[1] ?? '').trim(), chapters }
 }
 
 // A part's relationships (from its _rels file): id -> absolute target path inside the ZIP, and relationship type
@@ -361,11 +535,11 @@ async function readRels(zip: JSZip, partPath: string): Promise<Map<string, { tar
   return rels
 }
 
-function attr(tag: string, name: string): string {
+export function attr(tag: string, name: string): string {
   return new RegExp(`\\s${name}="([^"]*)"`).exec(tag)?.[1] ?? ''
 }
 
-function decodeXml(text: string): string {
+export function decodeXml(text: string): string {
   return text.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, code: string) => {
     const lower = code.toLowerCase()
     if (lower.startsWith('#x')) return String.fromCodePoint(parseInt(lower.slice(2), 16))

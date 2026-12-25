@@ -1,3 +1,5 @@
+import { countKinds, kindLabel, type DataKind, type PairType } from './dataKinds'
+
 export type Message = { role: 'user' | 'assistant'; content: string }
 
 // One question–answer pair with everything Cipher knows about it; pairs.jsonl stores these as-is
@@ -13,7 +15,17 @@ export type Pair = {
   variants: string[]
   // A plausible but flawed answer, for preference training
   rejected: string
+  // The kind of content it was made from, and what it practises. Datasets made before December 2026 don't have these.
+  kind?: DataKind
+  type?: PairType
+  // Set in the dataset editor: changed by hand, and marked as checked by a person
+  edited?: boolean
+  checked?: boolean
 }
+
+// Recognises a pair that was deleted or reworded in the editor, so an older copy of the dataset can't bring it back.
+// Holds fingerprints instead of the texts: stats.json gets published, and deleted text shouldn't be.
+export type RemovedPair = { source: string; chunk: number; passage: string; question: string }
 
 export type Chunk = {
   source: string
@@ -52,6 +64,8 @@ export function alpacaRows(pairs: Pair[]) {
       chunk: p.chunk,
       pair_id: p.id,
       variant,
+      ...(p.kind && { kind: p.kind }),
+      ...(p.type && { type: p.type }),
     }))
   )
 }
@@ -66,6 +80,12 @@ export function chatRows(pairs: Pair[]) {
       ],
     }))
   )
+}
+
+// The chat rows of each kind of content by itself, for training on one skill at a time. Only for datasets that mix kinds.
+export function kindFiles(pairs: Pair[]) {
+  const kinds = countKinds(pairs)
+  return kinds.length < 2 ? [] : kinds.map(([kind]) => ({ kind, name: `kind-${kind}`, path: `by-kind/${kind}.jsonl`, rows: chatRows(pairs.filter((p) => p.kind === kind)) }))
 }
 
 // Prompt / chosen / rejected: the format preference training (DPO) uses
@@ -90,6 +110,12 @@ export const CONFIG_DESCRIPTIONS: Record<string, string> = {
   chunks: 'The source text in chunks, each with a `context` line and `search_text` for retrieval (RAG)',
 }
 
+function describeConfig(name: string, hasKinds: boolean): string {
+  const kind = name.startsWith('kind-') ? (name.slice(5) as DataKind) : null
+  if (kind) return `The chat rows made from one kind of content: ${kindLabel(kind).toLowerCase()}`
+  return (CONFIG_DESCRIPTIONS[name] ?? '') + (name === 'alpaca' && hasKinds ? ', with the `kind` of content and `type` of question' : '')
+}
+
 export type CardInfo = {
   title: string
   summary: string
@@ -99,6 +125,8 @@ export type CardInfo = {
   createdAt: string
   reviewed: boolean
   configs: DatasetConfig[]
+  // The dataset's pairs, to say how many were edited or checked by a person
+  pairs?: Pair[]
 }
 
 // A Hugging Face dataset card: the README.md the Hub shows, with front matter that maps the files to configs and splits
@@ -121,6 +149,7 @@ export function datasetCard(info: CardInfo): string {
     '---',
   ]
 
+  const hasKinds = !!info.pairs?.some((p) => p.kind)
   const documents = info.sources.length === 1 ? '1 document' : `${info.sources.length} documents`
   const body = [
     `# ${info.title}`,
@@ -132,7 +161,7 @@ export function datasetCard(info: CardInfo): string {
     '',
     '| Config | Rows | Contents |',
     '|---|---|---|',
-    ...info.configs.map((c) => `| \`${c.name}\` | ${c.rows.toLocaleString('en-US')} | ${CONFIG_DESCRIPTIONS[c.name] ?? ''} |`),
+    ...info.configs.map((c) => `| \`${c.name}\` | ${c.rows.toLocaleString('en-US')} | ${describeConfig(c.name, hasKinds)} |`),
     '',
     '## How it was made',
     '',
@@ -140,7 +169,9 @@ export function datasetCard(info: CardInfo): string {
     '- For every chunk, Claude wrote question–answer pairs using only facts from that chunk, each with the exact sentence it is based on.',
     '- Every quote was checked word for word against the source text; pairs whose quote could not be found were dropped.',
     ...(info.reviewed ? ['- A second Claude pass checked every pair for accuracy and removed weak ones.'] : []),
+    ...kindLines(info.pairs ?? []),
     '- Exact duplicates were removed.',
+    ...handWork(info.pairs ?? []),
     '',
     '## Sources',
     '',
@@ -153,6 +184,26 @@ export function datasetCard(info: CardInfo): string {
   ]
 
   return [...frontMatter, '', ...body].join('\n')
+}
+
+function kindLines(pairs: Pair[]): string[] {
+  const kinds = countKinds(pairs)
+  if (!kinds.length) return []
+  return [
+    '- Answers with a number that is not in the source chunk were dropped.',
+    `- Questions were written to suit the content: ${kinds.map(([kind, count]) => `${kindLabel(kind).toLowerCase()} (${count.toLocaleString('en-US')})`).join(', ')}.`,
+  ]
+}
+
+// What a person did to the pairs in the dataset editor; nothing when they weren't touched
+function handWork(pairs: Pair[]): string[] {
+  const count = (n: number) => (n === 1 ? '1 pair was' : `${n.toLocaleString('en-US')} pairs were`)
+  const checked = pairs.filter((p) => p.checked).length
+  const edited = pairs.filter((p) => p.edited).length
+  return [
+    ...(checked ? [`- ${count(checked)} checked by a person.`] : []),
+    ...(edited ? [`- ${count(edited)} edited by hand, so ${edited === 1 ? 'its' : 'their'} wording may differ from what Claude wrote.`] : []),
+  ]
 }
 
 function sizeCategory(rows: number): string {

@@ -1,0 +1,268 @@
+.adm {
+  max-width: 1080px;
+}
+
+.adm h2 {
+  font-size: var(--t-head);
+}
+
+.adm-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+}
+
+.adm-numbers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--s5);
+  padding: var(--s2) 0 var(--s6);
+}
+
+.adm-numbers dt,
+.adm-numbers dd span {
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+.adm-numbers strong {
+  display: block;
+  font-size: 1.875rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.adm-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s6) var(--s7);
+}
+
+.adm-rule {
+  margin-top: var(--s5);
+  padding-top: var(--s5);
+  border-top: 1px solid var(--line);
+}
+
+.adm-read,
+.adm-note,
+.adm-empty {
+  color: var(--text-2);
+}
+
+.adm-note {
+  font-size: var(--t-small);
+}
+
+.adm-empty {
+  margin-top: var(--s2);
+}
+
+/* --- One bar a day --- */
+
+.adm-plot {
+  position: relative;
+  height: 148px;
+  margin-top: var(--s3);
+  padding-top: 18px;
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.adm-top {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: 0.75rem;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+}
+
+.adm-days {
+  display: flex;
+  height: 100%;
+}
+
+/* The whole column answers the pointer, not only the bar in it */
+.adm-day {
+  display: flex;
+  flex: 1;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0 1px;
+}
+
+.adm-day > span {
+  width: 100%;
+  max-width: 24px;
+  border-radius: 4px 4px 0 0;
+  background: var(--text-3);
+}
+
+.adm-day[data-today] > span {
+  background: var(--violet);
+}
+
+.adm-day[data-on] {
+  background: var(--raised);
+}
+
+.adm-day[data-on] > span {
+  background: var(--text);
+}
+
+.adm-ends {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  color: var(--text-3);
+  font-size: var(--t-small);
+}
+
+.adm-table {
+  margin-top: var(--s4);
+}
+
+.adm-table summary {
+  width: fit-content;
+  color: var(--text-2);
+  font-size: var(--t-small);
+  cursor: pointer;
+}
+
+.adm-table table {
+  width: 100%;
+  max-width: 520px;
+  margin-top: var(--s3);
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.adm-table th,
+.adm-table td {
+  padding: 6px var(--s3) 6px 0;
+  border-bottom: 1px solid var(--line);
+  font-weight: 400;
+  text-align: left;
+}
+
+.adm-table thead th {
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+/* --- Lists --- */
+
+.adm-bars {
+  display: grid;
+  gap: 10px;
+  margin-top: var(--s4);
+}
+
+.adm-bars li {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr) 4ch;
+  align-items: center;
+  gap: var(--s3);
+}
+
+.adm-bars strong {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.adm-bar > span {
+  display: block;
+  min-width: 3px;
+  height: 12px;
+  border-radius: 2px 4px 4px 2px;
+  background: var(--ink, var(--text-3));
+}
+
+.adm-money {
+  margin: var(--s3) 0 var(--s2);
+  color: var(--text-2);
+}
+
+.adm-money strong {
+  color: var(--text);
+  font-size: 1.875rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.adm-money ~ .adm-note {
+  margin-top: var(--s3);
+}
+
+.adm-controls {
+  display: grid;
+  justify-items: start;
+  gap: var(--s3);
+  margin-top: var(--s3);
+}
+
+.adm-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  align-items: center;
+  gap: var(--s4);
+  width: 100%;
+}
+
+.adm-reports li,
+.adm-latest li {
+  padding: var(--s3) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.adm-reports p {
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.adm-reports li > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  margin-top: var(--s1);
+}
+
+.adm-reports span,
+.adm-latest time {
+  color: var(--text-3);
+  font-size: var(--t-small);
+}
+
+.adm-latest li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding: var(--s2) 0;
+}
+
+.adm-latest time {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.adm-clear {
+  margin-top: var(--s5);
+}
+
+@media (max-width: 860px) {
+  .adm-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .adm-numbers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--s4);
+  }
+}

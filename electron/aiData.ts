@@ -1,5 +1,6 @@
-import type Anthropic from '@anthropic-ai/sdk'
-import { askForJson, describeClaudeError, isRequestLevelError, type JsonSchema } from './claude'
+import { askForJson, describeClaudeError, isRequestLevelError, type ClaudeClient } from './claude'
+import { isDataKind, isPairType, type DataKind, type PairType } from './dataKinds'
+import { knownNumbers, quoteFound, unknownNumbers } from './evidence'
 import {
   alpacaRows,
   approxTokens,
@@ -8,6 +9,7 @@ import {
   datasetCard,
   datasetTokens,
   jsonl,
+  kindFiles,
   normalizeText,
   preferenceRows,
   type Chunk,
@@ -15,11 +17,19 @@ import {
   type DatasetConfig,
   type Message,
   type Pair,
+  type RemovedPair,
 } from './formats'
 import { StoppedError, type Hooks } from './jobs'
+import { chunkPrompt, chunkSchema, maxPairs, overviewPrompt, overviewSchema, reviewPrompt, reviewSchema, type Overview } from './recipes'
 
-export type AiDataOptions = { review: boolean; extras: boolean }
-export type Overview = { title: string; language: string; summary: string }
+export type AiDataOptions = {
+  review: boolean
+  extras: boolean
+  // Datasets made before December 2026 don't have these two
+  content?: DataKind | 'auto'
+  thorough?: boolean
+}
+export type { Overview }
 export type AiDataStats = {
   source: string
   title: string
@@ -30,11 +40,19 @@ export type AiDataStats = {
   chunks: number
   pairs: number
   rows: { training: number; preferences: number; conversations: number }
-  dropped: { unverified: number; review: number; duplicates: number }
+  // numbers: answers with a number the passage doesn't contain (not counted before December 2026)
+  // wording: answers that talk about "the passage", which the reader of a dataset never sees
+  dropped: { unverified: number; review: number; duplicates: number; numbers?: number; wording?: number }
   approx_source_tokens: number
   approx_dataset_tokens: number
   skipped_chunks: number[]
   unreviewed_chunks: number
+  // Why the double-check failed, once per reason
+  review_errors?: string[]
+  // Chunks that are only a list of references, which Claude isn't asked about
+  reference_chunks?: number[]
+  // Pairs deleted or reworded in the editor; left out again when datasets are combined
+  removed_pairs?: RemovedPair[]
 }
 export type AiDataResult = {
   overview: Overview
@@ -44,15 +62,20 @@ export type AiDataResult = {
   stats: AiDataStats
   warning?: string
 }
-export type AiDataInput = { client: Anthropic; model: string; source: string; text: string; options: AiDataOptions }
+export type AiDataInput = { client: ClaudeClient; model: string; source: string; text: string; options: AiDataOptions }
 
-const CHUNK_CHARS = 8000 // ≈ 2,000 tokens
+export const CHUNK_CHARS = 8000 // ≈ 2,000 tokens
 const CONCURRENCY = 3
-// The start of a document is enough for its title, language and a summary
-const OVERVIEW_CHARS = 15000
+// Enough of a document for its title, language, summary and kind
+export const OVERVIEW_CHARS = 15000
+// How much of the previous passage goes along, so "he" or "this method" can be understood
+const BEFORE_CHARS = 500
 const MIN_REVIEW_SCORE = 3
+// Claude is asked for 4 to 6 messages, and sometimes doesn't stop there
+const MAX_CONVERSATION = 8
 
-// Split at paragraph breaks, falling back to sentence breaks and then hard cuts for oversized pieces
+// Split at paragraph breaks, falling back to line breaks, sentence ends, spaces and hard cuts for oversized pieces.
+// A table that continues in the next piece gets its header line(s) again, so its columns keep their names.
 export function chunkText(text: string, maxChars = CHUNK_CHARS): string[] {
   const paragraphs = text
     .replace(/\r\n?/g, '\n')
@@ -64,13 +87,71 @@ export function chunkText(text: string, maxChars = CHUNK_CHARS): string[] {
 }
 
 function splitLong(paragraph: string, maxChars: number): string[] {
-  const sentences = paragraph.match(/[^.!?]*[.!?]+\s*|[^.!?]+$/g) ?? [paragraph]
-  const pieces = sentences.flatMap((s) => {
-    const parts: string[] = []
-    for (let i = 0; i < s.length; i += maxChars) parts.push(s.slice(i, i + maxChars))
-    return parts
+  const lines = paragraph.split('\n')
+  const headers = tableHeaders(lines, maxChars)
+  const pieces: string[] = []
+  let current = ''
+  lines.forEach((line, i) => {
+    const header = headers[i]
+    if (current && current.length + 1 + line.length > maxChars) {
+      pieces.push(current)
+      current = header
+    }
+    // A single line that doesn't fit (often a whole paragraph) is cut up by itself
+    const room = maxChars - (header ? header.length + 1 : 0)
+    const parts = line.length > room ? splitLine(line, room) : [line]
+    parts.forEach((part, n) => {
+      if (n > 0) {
+        pieces.push(current)
+        current = header
+      }
+      current = current ? `${current}\n${part}` : part
+    })
   })
-  return pack(pieces, maxChars, '')
+  pieces.push(current)
+  return pieces.filter((p) => p.trim())
+}
+
+// After sentence ends (never inside "3.14" or "example.com"), then after spaces, then anywhere
+function splitLine(line: string, maxChars: number): string[] {
+  const pieces = [/(?<=[.!?…]\s+)(?=\S)/, /(?<=\s)(?=\S)/].reduce(
+    (parts, boundary) => parts.flatMap((p) => (p.length > maxChars ? p.split(boundary) : [p])),
+    [line]
+  )
+  const cut = pieces.flatMap((p) => Array.from({ length: Math.ceil(p.length / maxChars) }, (_, i) => p.slice(i * maxChars, (i + 1) * maxChars)))
+  return pack(cut, maxChars, '')
+}
+
+// For every line, the header to repeat when a piece starts with that line: '' outside tables and for the header itself
+function tableHeaders(lines: string[], maxChars: number): string[] {
+  // A header that takes up much of a piece isn't worth repeating
+  const usable = (header: string) => (header.length < maxChars / 4 ? header : '')
+  const csv = csvHeader(lines)
+  if (csv) return lines.map((_, i) => (i ? usable(csv) : ''))
+
+  const headers: string[] = []
+  let header = ''
+  lines.forEach((line, i) => {
+    if (!line.trimStart().startsWith('|')) header = ''
+    headers.push(header)
+    const isDivider = line.includes('-') && /^\s*\|[\s:|-]+$/.test(line)
+    if (isDivider && i > 0 && lines[i - 1].includes('|')) header = usable(`${lines[i - 1]}\n${line}`)
+  })
+  return headers
+}
+
+// The first line of a CSV-like block: nearly all lines have the same number of separators, and the first one has no numbers
+function csvHeader(lines: string[]): string {
+  const sample = lines.slice(0, 50).filter((line) => line.trim())
+  if (sample.length < 3) return ''
+  const columns = (line: string, separator: RegExp) => line.replace(/"[^"]*"/g, '').split(separator).length
+  // "one, two" is a sentence; "one,two" is a row
+  const isTable = [/;(?!\s)/, /\t/, /,(?!\s)/].some((separator) => {
+    const count = columns(sample[0], separator)
+    return count > 1 && sample.filter((line) => columns(line, separator) === count).length >= sample.length * 0.8
+  })
+  const hasNumbers = lines[0].split(/[;\t,]/).some((cell) => /^[\s"'$€₺£%+-]*\d[\d\s.:/-]*[\s"'$€₺£%]*$/.test(cell))
+  return isTable && !hasNumbers ? lines[0] : ''
 }
 
 function pack(pieces: string[], maxChars: number, separator: string): string[] {
@@ -88,165 +169,12 @@ function pack(pieces: string[], maxChars: number, separator: string): string[] {
   return chunks
 }
 
-// A quote counts as found when each of its sentences appears word for word in the passage,
-// ignoring case, spacing, curly quotes, dashes, ligatures and words hyphenated across line breaks
-export function quoteFound(quote: string, passage: string): boolean {
-  const text = matchable(passage)
-  const parts = quote
-    .split(/\.\.\.|…|(?<=[.!?])\s+/)
-    .map((part) => matchable(part).replace(/^["'\s]+|["'\s.!?;:,]+$/g, ''))
-    .filter((part) => part.split(' ').length >= 3)
-  return parts.length > 0 && parts.every((part) => text.includes(part))
-}
-
-function matchable(text: string): string {
-  return text
-    .normalize('NFKC')
-    .replace(/[‐‑‒–—―]/g, '-')
-    .replace(/-\s*\n\s*/g, '')
-    .replace(/-/g, ' ')
-    .replace(/[‘’‚‛′]/g, "'")
-    .replace(/[“”„‟″]/g, '"')
-    .replace(/\s+/g, ' ')
-    .toLowerCase()
-    .trim()
-}
-
-const OVERVIEW_SCHEMA: JsonSchema = {
-  type: 'object',
-  properties: {
-    title: { type: 'string' },
-    language: { type: 'string' },
-    summary: { type: 'string' },
-  },
-  required: ['title', 'language', 'summary'],
-  additionalProperties: false,
-}
-
-function overviewPrompt(text: string): string {
-  return `Below is the beginning of a document. Return:
-- title: the document's title, or a short descriptive title if it has none
-- language: the ISO 639-1 code of the document's main language, such as "en" or "tr"
-- summary: two sentences on what the whole document covers, written in the document's language
-
-Document:
-${text.slice(0, OVERVIEW_CHARS)}`
-}
-
-function chunkSchema(extras: boolean): JsonSchema {
-  const pairProperties: Record<string, unknown> = {
-    instruction: { type: 'string' },
-    output: { type: 'string' },
-    quote: { type: 'string' },
-    ...(extras ? { variants: { type: 'array', items: { type: 'string' } }, rejected: { type: 'string' } } : {}),
-  }
-  const conversation = {
-    type: 'array',
-    items: {
-      type: 'object',
-      properties: { role: { type: 'string', enum: ['user', 'assistant'] }, content: { type: 'string' } },
-      required: ['role', 'content'],
-      additionalProperties: false,
-    },
-  }
-  return {
-    type: 'object',
-    properties: {
-      context: { type: 'string' },
-      pairs: {
-        type: 'array',
-        items: { type: 'object', properties: pairProperties, required: Object.keys(pairProperties), additionalProperties: false },
-      },
-      ...(extras ? { conversation } : {}),
-    },
-    required: extras ? ['context', 'pairs', 'conversation'] : ['context', 'pairs'],
-    additionalProperties: false,
-  }
-}
-
-function chunkPrompt(passage: string, overview: Overview, extras: boolean): string {
-  const about = overview.summary ? `"${overview.title}" — ${overview.summary}` : `"${overview.title}"`
-  return `You are building a fine-tuning dataset that teaches a language model the knowledge contained in a document.
-
-The document: ${about}
-
-Below is one passage from that document. Based ONLY on this passage, return:
-
-context: one or two sentences that place this passage within the whole document (which part it is and what it covers), so a search engine can find it later. Do not repeat the passage.
-
-pairs: up to 6 instruction-response pairs.
-- Mix the types: factual questions, "explain" requests, and short summaries of a specific idea.
-- Every instruction must make sense on its own, without the passage. Never refer to "the passage", "the text", "the document" or "this section" — name the actual subject instead.
-- Every output must be accurate and complete, and use only information from the passage. Answer directly, in full sentences.
-- quote: copy, word for word, the sentence or sentences from the passage that the output is based on. Do not change, shorten or fix a single word.${
-    extras
-      ? `
-- variants: two differently worded instructions that ask for exactly the same thing.
-- rejected: a plausible-sounding but flawed answer to the instruction: subtly wrong, incomplete, or containing a claim the passage does not support.`
-      : ''
-  }
-- No duplicate or near-duplicate pairs.
-- Skip boilerplate such as tables of contents, reference lists, page headers and copyright notices. If the passage has little real content, return fewer pairs or an empty list.${
-    extras
-      ? `
-
-conversation: a natural conversation of 4 to 6 messages between a curious user and an assistant about this passage. Start with the user and alternate. Follow-up questions should build on earlier answers, and the assistant must only state facts from the passage.`
-      : ''
-  }
-
-Write everything in the same language as the passage.
-
-Passage:
-${passage}`
-}
-
-const REVIEW_SCHEMA: JsonSchema = {
-  type: 'object',
-  properties: {
-    reviews: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          index: { type: 'integer' },
-          accurate: { type: 'boolean' },
-          standalone: { type: 'boolean' },
-          score: { type: 'integer' },
-          issue: { type: 'string' },
-        },
-        required: ['index', 'accurate', 'standalone', 'score', 'issue'],
-        additionalProperties: false,
-      },
-    },
-  },
-  required: ['reviews'],
-  additionalProperties: false,
-}
-
-function reviewPrompt(passage: string, pairs: DraftPair[]): string {
-  return `You are checking a fine-tuning dataset for quality. Below is a passage and a numbered list of question-answer pairs that were written from it.
-
-For every pair, return:
-- index: the pair's number
-- accurate: true only if every claim in the answer is supported by the passage
-- standalone: true if the question makes sense to someone who has not seen the passage
-- score: 1 to 5 for how useful the pair is as training data (5 = excellent)
-- issue: a few words on the main problem, or an empty string
-
-Be strict: a single unsupported claim makes accurate false.
-
-Passage:
-${passage}
-
-Pairs:
-${pairs.map((p, i) => `${i}. Q: ${p.instruction}\n   A: ${p.output}`).join('\n')}`
-}
-
-type DraftPair = { instruction: string; output: string; quote: string; variants: string[]; rejected: string }
-type Review = { index: number; accurate: boolean; standalone: boolean; score: number; issue: string }
+type DraftPair = { kind: DataKind; type?: PairType; instruction: string; output: string; quote: string; variants: string[]; rejected: string }
+type Review = { index: number; accurate: boolean; standalone: boolean; score: number; wrong_variants?: number[]; flawed_is_wrong?: boolean }
+type ReviewReply = { reviews?: Review[]; conversation_accurate?: boolean }
 type ChunkReply = {
   context?: string
-  pairs?: { instruction?: string; output?: string; quote?: string; variants?: string[]; rejected?: string }[]
+  pairs?: { type?: string; instruction?: string; output?: string; quote?: string; variants?: string[]; rejected?: string }[]
   conversation?: Message[]
 }
 type ChunkOutcome = {
@@ -254,14 +182,25 @@ type ChunkOutcome = {
   pairs: DraftPair[]
   conversation: Message[] | null
   unverified: number
+  wrongNumbers: number
+  wording: number
   failedReview: number
-  reviewFailed: boolean
+  // Why these pairs couldn't be double-checked
+  reviewError?: string
 }
+type Passage = { text: string; before: string; kind: DataKind }
 
 export async function generateAiData({ client, model, source, text, options }: AiDataInput, hooks: Hooks): Promise<AiDataResult> {
+  if (hooks.shouldStop()) throw new StoppedError()
   const texts = chunkText(text)
   hooks.onProgress('Reading the document…', 0, texts.length)
-  const overview = await getOverview(client, model, source, text)
+  const chosen = options.content ?? 'auto'
+  const { overview, kind } = await getOverview(client, model, source, text, chosen === 'auto')
+  const passages = texts.map((t, i): Passage => ({ text: t, before: i ? ending(texts[i - 1]) : '', kind: chosen === 'auto' ? (obviousKind(t) ?? kind) : chosen }))
+
+  // Reference lists teach nothing. A document that is nothing else is still read, because it may be about them.
+  const references = passages.flatMap((p, i) => (!obviousKind(p.text) && isReferenceList(p.text) ? [i] : []))
+  if (references.length === texts.length) references.length = 0
 
   const outcomes: ChunkOutcome[] = []
   let firstError: unknown
@@ -278,13 +217,17 @@ export async function generateAiData({ client, model, source, text, options }: A
       }
       const index = next++
       try {
-        outcomes[index] = await processChunk(client, model, texts[index], overview, options)
+        outcomes[index] = references.includes(index) ? NOTHING : await processChunk(client, model, passages[index], overview, options)
       } catch (err) {
+        if (err instanceof StoppedError) {
+          stoppedByUser = true
+          return
+        }
         firstError ??= err
         // Request-level errors (bad key, no credit) would fail every remaining chunk the same way
         if (isRequestLevelError(err)) failedHard = true
       }
-      hooks.onProgress(`Generating training data… ${++done} of ${texts.length} chunks done`, done, texts.length)
+      hooks.onProgress(`Writing questions and answers… ${++done} of ${texts.length} parts done`, done, texts.length)
     }
   }
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, texts.length) }, worker))
@@ -294,15 +237,18 @@ export async function generateAiData({ client, model, source, text, options }: A
     return { source, chunk: i + 1, context, text: t, search_text: context ? `${context}\n\n${t}` : t, approx_tokens: approxTokens(t) }
   })
 
-  const dropped = { unverified: 0, review: 0, duplicates: 0 }
+  const dropped = { unverified: 0, review: 0, duplicates: 0, numbers: 0, wording: 0 }
   const seen = new Set<string>()
   const pairs: Pair[] = []
   const conversations: Conversation[] = []
   outcomes.forEach((outcome, i) => {
     dropped.unverified += outcome.unverified
     dropped.review += outcome.failedReview
+    dropped.numbers += outcome.wrongNumbers
+    dropped.wording += outcome.wording
     outcome.pairs.forEach((p, n) => {
-      const key = `${normalizeText(p.instruction)}\n${normalizeText(p.output)}`
+      // The same question with two different answers would teach a model to guess, so the first one counts
+      const key = normalizeText(p.instruction)
       if (seen.has(key)) {
         dropped.duplicates++
         return
@@ -316,18 +262,19 @@ export async function generateAiData({ client, model, source, text, options }: A
   if (pairs.length === 0) {
     if (stoppedByUser) throw new StoppedError()
     if (firstError) throw firstError
-    throw new Error('No usable training pairs came out of this document: every pair failed the quote check or the double-check.')
+    throw new Error('No usable training pairs came out of this document: every pair failed the checks.')
   }
 
   const skipped = texts.map((_, i) => i + 1).filter((n) => !outcomes[n - 1])
-  const unreviewed = outcomes.filter((o) => o.reviewFailed).length
+  const reviewErrors = outcomes.flatMap((o) => o.reviewError ?? [])
+  const unreviewed = reviewErrors.length
   const stats: AiDataStats = {
     source,
     title: overview.title,
     language: overview.language,
     model,
     created_at: new Date().toISOString(),
-    options: { review: options.review, extras: options.extras },
+    options: { review: options.review, extras: options.extras, content: chosen, thorough: options.thorough ?? false },
     chunks: texts.length,
     pairs: pairs.length,
     rows: { training: alpacaRows(pairs).length, preferences: preferenceRows(pairs).length, conversations: conversations.length },
@@ -336,74 +283,143 @@ export async function generateAiData({ client, model, source, text, options }: A
     approx_dataset_tokens: datasetTokens(pairs),
     skipped_chunks: skipped,
     unreviewed_chunks: unreviewed,
+    ...(unreviewed && { review_errors: [...new Set(reviewErrors)] }),
+    ...(references.length && { reference_chunks: references.map((i) => i + 1) }),
   }
 
   const warnings: string[] = []
-  if (stoppedByUser) warnings.push(`Stopped early: ${texts.length - skipped.length} of ${texts.length} chunks were processed.`)
+  if (stoppedByUser) warnings.push(`Stopped early: ${texts.length - skipped.length} of ${texts.length} parts of the document were read.`)
   else if (skipped.length) {
-    warnings.push(`${skipped.length} of ${texts.length} chunks couldn't be processed, so their training data is missing. ${describeClaudeError(firstError)}`)
+    warnings.push(`${skipped.length} of ${texts.length} parts of the document couldn't be read, so their questions are missing. ${describeClaudeError(firstError)}`)
   }
-  if (unreviewed) warnings.push(`${unreviewed} chunk${unreviewed === 1 ? '' : 's'} couldn't be double-checked, so their pairs only passed the quote check.`)
+  if (unreviewed) {
+    const where = outcomes.flatMap((o, i) => (o.reviewError ? [i + 1] : []))
+    warnings.push(`${where.length > 1 ? `Parts ${where.slice(0, -1).join(', ')} and ${where[where.length - 1]}` : `Part ${where[0]}`} couldn't be double-checked, so read those answers yourself. ${[...new Set(reviewErrors)].join(' ')}`)
+  }
 
   return { overview, chunks, pairs, conversations, stats, ...(warnings.length ? { warning: warnings.join(' ') } : {}) }
 }
 
-async function getOverview(client: Anthropic, model: string, source: string, text: string): Promise<Overview> {
+// What the document is, from its beginning and, when it's long, a look at its middle and end
+async function getOverview(client: ClaudeClient, model: string, source: string, text: string, chooseKind: boolean): Promise<{ overview: Overview; kind: DataKind }> {
   try {
-    const reply = (await askForJson(client, model, overviewPrompt(text), OVERVIEW_SCHEMA)) as Partial<Overview>
+    const reply = (await askForJson(client, model, overviewPrompt(excerpt(text), chooseKind), overviewSchema(chooseKind))) as Partial<Overview> & { kind?: string }
     const language = (reply.language ?? '').trim().toLowerCase()
-    return { title: reply.title?.trim() || source, language: /^[a-z]{2}$/.test(language) ? language : '', summary: reply.summary?.trim() ?? '' }
+    const overview = { title: reply.title?.trim() || source, language: /^[a-z]{2}$/.test(language) ? language : '', summary: reply.summary?.trim() ?? '' }
+    return { overview, kind: isDataKind(reply.kind) ? reply.kind : 'articles' }
   } catch (err) {
-    // Only the title, language and summary depend on this, so carry on without them unless every request would fail
+    // Everything else works without an overview, so carry on unless every request would fail
     if (isRequestLevelError(err)) throw err
-    return { title: source, language: '', summary: '' }
+    return { overview: { title: source, language: '', summary: '' }, kind: 'articles' }
   }
 }
 
-async function processChunk(client: Anthropic, model: string, passage: string, overview: Overview, options: AiDataOptions): Promise<ChunkOutcome> {
-  const reply = (await askForJson(client, model, chunkPrompt(passage, overview, options.extras), chunkSchema(options.extras))) as ChunkReply
-  const candidates = (reply.pairs ?? []).map(cleanPair).filter((p) => p.instruction && p.output)
-  const verified = candidates.filter((p) => quoteFound(p.quote, passage))
+function excerpt(text: string): string {
+  if (text.length <= OVERVIEW_CHARS) return text
+  const piece = OVERVIEW_CHARS / 5
+  const middle = Math.floor((text.length - piece) / 2)
+  return [text.slice(0, piece * 3), text.slice(middle, middle + piece), text.slice(-piece)].join('\n\n[...]\n\n')
+}
+
+// Tables and code can be recognised without Claude, so they get their own recipe even in the middle of something else
+export function obviousKind(passage: string): DataKind | null {
+  const lines = passage.split('\n').filter((line) => line.trim())
+  const share = (matches: (line: string) => boolean) => lines.filter(matches).reduce((sum, line) => sum + line.length, 0) / Math.max(1, passage.length)
+  if (csvHeader(lines) || share((line) => /^\s*\|.*\|\s*$/.test(line)) > 0.6) return 'tables'
+  if (lines.length > 5 && share(looksLikeCode) > 0.5) return 'code'
+  return null
+}
+
+const looksLikeCode = (line: string) =>
+  /[{};]\s*$|^\s*(import|from|export|const|let|var|def|class|function|return|public|private|static|#include|using|package|SELECT|INSERT|CREATE)\b.*[({;:=<"'*]|^\s*(\/\/|\$ |<\/?[a-z][\w-]*[ >])|\w\(.*\)\s*[;:{]?\s*$/.test(line)
+
+// The last words of a passage, from the start of a line or sentence
+function ending(text: string): string {
+  const tail = text.slice(-BEFORE_CHARS)
+  if (tail.length === text.length) return tail
+  const start = tail.search(/(?<=\n|[.!?…]\s)\S/)
+  return tail.slice(Math.max(0, start)).trim()
+}
+
+async function processChunk(client: ClaudeClient, model: string, { text: passage, before, kind }: Passage, overview: Overview, options: AiDataOptions): Promise<ChunkOutcome> {
+  const pairs = maxPairs(passage.length, CHUNK_CHARS, options.thorough ?? false)
+  const prompt = chunkPrompt({ passage, before, overview, kind, pairs, extras: options.extras })
+  const reply = (await askForJson(client, model, prompt, chunkSchema(kind, options.extras))) as ChunkReply
+  const candidates = (reply.pairs ?? []).map((p) => cleanPair(p, kind)).filter((p) => p.instruction && p.output)
+  const quoted = candidates.filter((p) => quoteFound(p.quote, passage))
+  const numbers = knownNumbers(passage)
+  // A question may bring its own numbers ("my order is 45 days old"), so an answer may repeat those
+  const rightNumbers = quoted.filter((p) => !unknownNumbers(p.output, new Set([...numbers, ...knownNumbers(p.instruction)])).length)
+  // Unless the document itself talks about a passage, such as a secret one
+  const pointsAtPassage = (words: string) => MENTIONS_PASSAGE.test(words) && !MENTIONS_PASSAGE.test(passage)
+  const verified = rightNumbers
+    .filter((p) => !pointsAtPassage(`${p.instruction}\n${p.output}`))
+    .map((p) => ({ ...p, variants: p.variants.filter((v) => !pointsAtPassage(v)), rejected: pointsAtPassage(p.rejected) ? '' : p.rejected }))
+  // A passage without one good pair has nothing to talk about, and its conversation wouldn't get double-checked either
+  let conversation = verified.length ? validConversation(reply.conversation, numbers, pointsAtPassage) : null
 
   let kept = verified
-  let reviewFailed = false
+  let reviewError: string | undefined
   if (options.review && verified.length > 0) {
     try {
-      const reviews = await reviewPairs(client, model, passage, verified)
-      kept = verified.filter((_, i) => passesReview(reviews.get(i)))
+      const request = reviewPrompt(passage, kind, verified, conversation, options.extras)
+      const ask = () => askForJson(client, model, request, reviewSchema(options.extras, !!conversation)) as Promise<ReviewReply>
+      const review = await ask().catch((err) => {
+        if (isRequestLevelError(err) || err instanceof StoppedError) throw err
+        return ask()
+      })
+      const reviews = new Map((review.reviews ?? []).map((r) => [r.index, r]))
+      kept = verified.flatMap((p, i) => {
+        const verdict = reviews.get(i)
+        if (!passesReview(verdict)) return []
+        // Training against a "wrong" answer that is actually right would do harm, and so would a wording the answer doesn't fit
+        const variants = p.variants.filter((_, n) => !verdict?.wrong_variants?.includes(n + 1))
+        return [{ ...p, variants, rejected: verdict?.flawed_is_wrong === false ? '' : p.rejected }]
+      })
+      if (review.conversation_accurate === false) conversation = null
     } catch (err) {
-      // These pairs are already paid for and passed the quote check, so keep them unless every request would fail
+      // These pairs are already paid for and passed the free checks, so keep them unless every request would fail
       if (isRequestLevelError(err)) throw err
-      reviewFailed = true
+      reviewError = describeClaudeError(err)
     }
   }
 
   return {
     context: (reply.context ?? '').trim(),
     pairs: kept,
-    conversation: validConversation(reply.conversation),
-    unverified: candidates.length - verified.length,
+    conversation,
+    unverified: candidates.length - quoted.length,
+    wrongNumbers: quoted.length - rightNumbers.length,
+    wording: rightNumbers.length - verified.length,
     failedReview: verified.length - kept.length,
-    reviewFailed,
+    reviewError,
   }
 }
 
-async function reviewPairs(client: Anthropic, model: string, passage: string, pairs: DraftPair[]): Promise<Map<number, Review>> {
-  const reply = (await askForJson(client, model, reviewPrompt(passage, pairs), REVIEW_SCHEMA)) as { reviews?: Review[] }
-  return new Map((reply.reviews ?? []).map((r) => [r.index, r]))
+const NOTHING: ChunkOutcome = { context: '', pairs: [], conversation: null, unverified: 0, wrongNumbers: 0, wording: 0, failedReview: 0 }
+
+// What sources are made of. Citations inside a sentence, like "Smith et al. (2012)", don't count.
+const REFERENCE_MARKS = /\bdoi\b|\b(?:PMID|PMC|ISBN|ISSN|S2CID|OCLC|arXiv)\b|\bRetrieved\b|\bpp\. ?\d|\b\d+ ?\(\d+\) ?[:,] ?\d|\((?:19|20)\d\d[a-z]?(?:-\d\d-\d\d)?\)\./gi
+
+// Full of sources from its first quarter to its last, so an article that ends in a few references isn't one
+export function isReferenceList(passage: string): boolean {
+  const quarter = Math.ceil(passage.length / 4)
+  return passage.length > 400 && [0, 1, 2, 3].every((i) => (passage.slice(i * quarter, (i + 1) * quarter).match(REFERENCE_MARKS) ?? []).length >= Math.max(2, quarter / 150))
 }
 
-// A pair the reviewer skipped is kept: it has already passed the quote check
+// A pair the reviewer skipped is kept: it has already passed the free checks
 function passesReview(review: Review | undefined): boolean {
   return !review || (review.accurate && review.standalone && review.score >= MIN_REVIEW_SCORE)
 }
 
-function cleanPair(p: NonNullable<ChunkReply['pairs']>[number]): DraftPair {
-  const instruction = (p.instruction ?? '').trim()
-  const output = (p.output ?? '').trim()
-  const rejected = (p.rejected ?? '').trim()
-  const variants = [...new Set((p.variants ?? []).map((v) => v.trim()))].filter((v) => v && normalizeText(v) !== normalizeText(instruction))
+function cleanPair(p: NonNullable<ChunkReply['pairs']>[number], kind: DataKind): DraftPair {
+  const instruction = withoutReference(p.instruction ?? '')
+  const output = withoutReference(p.output ?? '')
+  const rejected = withoutReference(p.rejected ?? '')
+  const variants = [...new Set((p.variants ?? []).map(withoutReference))].filter((v) => v && normalizeText(v) !== normalizeText(instruction))
   return {
+    kind,
+    ...(isPairType(p.type) && { type: p.type }),
     instruction,
     output,
     quote: (p.quote ?? '').trim(),
@@ -412,12 +428,32 @@ function cleanPair(p: NonNullable<ChunkReply['pairs']>[number]): DraftPair {
   }
 }
 
-// Training needs a conversation that starts with the user, alternates, and ends with an answer
-function validConversation(messages: Message[] | undefined): Message[] | null {
-  const turns = (messages ?? []).map((m) => ({ role: m.role, content: m.content.trim() })).filter((m) => m.content)
+const REFERENCES = [
+  /^(?:according to|based on|as (?:stated|described|mentioned|explained) in|in) (?:the|this) (?:(?:above|given|provided) )?(?:passage|text|excerpt|document|section)(?: above)?,\s*/i,
+  /^(?:bu |verilen |yukarıdaki )?(?:metne|pasaja|parçaya|belgeye|bölüme) göre,?\s*/i,
+]
+
+// "According to the passage, water boils" means nothing without the passage; "Water boils" does
+function withoutReference(text: string): string {
+  const trimmed = text.trim()
+  const rest = REFERENCES.reduce((t, reference) => t.replace(reference, ''), trimmed)
+  if (rest === trimmed || !rest) return trimmed
+  const first = rest[0] === 'i' && /^(?:bu |verilen |yukarıdaki )?(?:metne|pasaja|parçaya|belgeye|bölüme)/i.test(trimmed) ? 'İ' : rest[0].toUpperCase()
+  return first + rest.slice(1)
+}
+
+// "The passage doesn't say" means nothing to someone who only sees the conversation
+const MENTIONS_PASSAGE = /\b(?:the|this) (?:passage|excerpt)\b(?! of time)|\b(?:the|this) text (?:says|states|mentions|does|describes|suggests|implies|only)|\b(?:the|this) (?:article|document) (?:says|states|mentions|suggests|implies)|\b(?:bu )?(?:pasaj|metin)(?:da|de|a göre|e göre)\b/i
+
+// Training needs a conversation that starts with the user, alternates, and ends with an answer, with no numbers made up on the way
+function validConversation(messages: Message[] | undefined, known: Set<string>, pointsAtPassage: (words: string) => boolean): Message[] | null {
+  const turns = (messages ?? []).map((m) => ({ role: m.role, content: m.content.trim() })).filter((m) => m.content).slice(0, MAX_CONVERSATION)
   while (turns.length && turns[turns.length - 1].role !== 'assistant') turns.pop()
   const alternates = turns.every((m, i) => m.role === (i % 2 === 0 ? 'user' : 'assistant'))
-  return turns.length >= 2 && alternates ? turns : null
+  const said = (role: string) => turns.filter((m) => m.role === role).map((m) => m.content).join('\n')
+  const answers = said('assistant')
+  const sound = !pointsAtPassage(answers) && !unknownNumbers(answers, new Set([...known, ...knownNumbers(said('user'))])).length
+  return turns.length >= 2 && alternates && sound ? turns : null
 }
 
 export function aiDataFiles(result: AiDataResult): Record<string, string> {
@@ -431,6 +467,9 @@ export function aiDataFiles(result: AiDataResult): Record<string, string> {
     { name: 'chunks', train: 'chunks.jsonl', rows: chunks.length },
     { name: 'pairs', train: 'pairs.jsonl', rows: pairs.length },
   ]
+  // One file per kind of content, when the dataset has several
+  const byKind = kindFiles(pairs)
+  configs.push(...byKind.map(({ name, path, rows }) => ({ name, train: path, rows: rows.length })))
 
   return {
     'pairs.jsonl': jsonl(pairs),
@@ -439,6 +478,7 @@ export function aiDataFiles(result: AiDataResult): Record<string, string> {
     ...(preferences.length ? { 'preferences.jsonl': jsonl(preferences) } : {}),
     ...(conversations.length ? { 'conversations.jsonl': jsonl(conversationRows(conversations)) } : {}),
     'chunks.jsonl': jsonl(chunks),
+    ...Object.fromEntries(byKind.map(({ path, rows }) => [path, jsonl(rows)])),
     'stats.json': JSON.stringify(stats, null, 2),
     'README.md': datasetCard({
       title: overview.title,
@@ -449,6 +489,7 @@ export function aiDataFiles(result: AiDataResult): Record<string, string> {
       createdAt: stats.created_at,
       reviewed: stats.options.review,
       configs,
+      pairs,
     }),
   }
 }
