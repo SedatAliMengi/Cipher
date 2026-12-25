@@ -5,6 +5,7 @@
 # Build artifacts — key is baked in by Vite, never commit
 dist/
 dist-electron/
+dist-web/
 release/
 
 # Dependencies

@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import type { Estimate } from '../../../electron/types'
 import { Button, Notice } from '../../components/ui'
 import { formatCost } from '../../lib/format'
+import { ONLINE } from '../../lib/host'
 
 type Props = {
   label: string
@@ -17,6 +18,8 @@ type Props = {
 }
 
 function costText({ empty, estimate, estimating }: Props): ReactNode {
+  // Online, people have a number of results a day instead of a bill. The first note says how many are left.
+  if (ONLINE) return empty ? 'Add a document to start' : estimating || !estimate ? 'One moment…' : <strong>{estimate.notes[0]}</strong>
   if (empty) return 'Add a document to see what it costs'
   if (estimating || !estimate) return 'Working out the cost…'
   if (estimate.costUsd === null) return "The cost can't be estimated"
@@ -40,7 +43,7 @@ export function RunBar(props: Props) {
           <p className="new-cost">{costText(props)}</p>
           {blocked && <p className="new-bar-note new-blocked">{blocked}</p>}
           {!blocked &&
-            estimate?.notes.map((note) => (
+            estimate?.notes.slice(ONLINE ? 1 : 0).map((note) => (
               <p key={note} className="new-bar-note">
                 {note}
               </p>

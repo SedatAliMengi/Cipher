@@ -5,6 +5,7 @@ import { DownloadIcon, EditIcon, TrashIcon } from '../components/icons'
 import { KindGlyph } from '../components/KindGlyph'
 import { Button, EmptyState, IconButton, Notice, SearchInput } from '../components/ui'
 import { formatCost, formatDate, isDatasetKind, modeInk, modeLabel, MODES, plural } from '../lib/format'
+import { ONLINE } from '../lib/host'
 import { useNav } from '../state/nav'
 import { useRuns } from '../state/runs'
 import RenameDialog from './results/RenameDialog'
@@ -213,7 +214,7 @@ export default function LibraryScreen() {
       <header className="page-head">
         <div>
           <h1 className="page-title">Library</h1>
-          <p className="page-lead">Everything you made, saved on this computer.</p>
+          <p className="page-lead">{ONLINE ? 'Everything you made, saved in your account.' : 'Everything you made, saved on this computer.'}</p>
         </div>
       </header>
 

@@ -24,7 +24,8 @@ const CONFIRM_FROM_USD = 1
 
 const NONE: Problems = { unsupported: [], zips: [], truncated: [] }
 
-export default function NewScreen() {
+// `mayStart` lets the website ask for a sign-in first; the draft stays as it is
+export default function NewScreen({ mayStart }: { mayStart?: () => boolean }) {
   const { sources, setSources, mode, setMode, options, setOptions, running, stopping, progress, startedAt, error, stopped, clearError, start, stop } = useJob()
   const { go } = useNav()
   const { showDatasets } = useRuns()
@@ -76,6 +77,7 @@ export default function NewScreen() {
 
   const begin = () => {
     setConfirming(false)
+    if (mayStart && !mayStart()) return
     setProblems(NONE)
     void start()
   }

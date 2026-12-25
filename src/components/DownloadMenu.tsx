@@ -1,6 +1,7 @@
 import { useId, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { DOWNLOADS, type DownloadFormat } from '../../electron/downloads'
 import type { DocumentMode, RunSummary } from '../../electron/types'
+import { ONLINE } from '../lib/host'
 import { useRuns } from '../state/runs'
 import { DownloadIcon } from './icons'
 import { Button, IconButton } from './ui'
@@ -93,7 +94,7 @@ export function DownloadMenu({ run, item, variant = 'button', label = 'Download'
           choices.map((choice) => (
             <button key={choice.format} type="button" role="menuitem" tabIndex={-1} className="menu-item" onClick={() => void save(choice.format)}>
               <span>{choice.label}</span>
-              <span className="menu-hint">{choice.hint}</span>
+              <span className="menu-hint">{ONLINE && choice.format === 'pdf' ? "Choose 'Save as PDF' in the print window" : choice.hint}</span>
             </button>
           ))}
       </div>

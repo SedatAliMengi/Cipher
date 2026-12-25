@@ -6,7 +6,7 @@ import { useJob } from '../state/job'
 import { AMOUNTS } from './new/sources'
 import './settings.css'
 
-function Section({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) {
+export function Section({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) {
   return (
     <section className="set-section">
       <div className="set-head">
@@ -18,7 +18,7 @@ function Section({ title, aside, children }: { title: string; aside?: ReactNode;
   )
 }
 
-function Defaults() {
+export function Defaults() {
   const { sources, running, setMode, setOptions } = useJob()
   const [settings, setSettings] = useState<Settings | null>(null)
   const [saved, setSaved] = useState(false)

@@ -5,6 +5,7 @@
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
+    "web": "vite --config vite.web.config.ts",
     "build": "tsc && vite build && electron-builder",
     "preview": "vite preview"
   },
